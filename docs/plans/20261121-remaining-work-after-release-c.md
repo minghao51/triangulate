@@ -109,7 +109,7 @@ artifact classes remain (raw JSON/log artifacts and one screenshot) and that the
 are ephemeral `/tmp` evidence, not durable. Acceptance: no pushed doc implies a
 file that no longer exists — satisfied by disclosure, not by recovery.
 
-### H2 — Browser coverage gaps — **WebKit closed 2026-11-28; load test still open**
+### H2 — Browser coverage gaps — **closed 2026-11-28** (load test backlogged)
 Recorded as not proven in the V01 entry: the run was Chrome-driven through the
 Playwright CLI — no Firefox/Safari matrix, no mobile viewport, no load test.
 2026-11-22 evidence: the 10-test B03 fixture journey passed in both Chromium and
@@ -125,8 +125,13 @@ assertions would have silently skipped on WebKit and reported a false green.
 where it is missing the engine is recorded as not proven rather than silently
 dropped (`REFINEMENT_GATE_WEBKIT=0` opts out).
 
-**Still not proven:** a search **load test** — the benchmark remains a latency
-record, not a load test.
+**Backlogged, 2026-11-28 — a search load test.** Owner decision: not scheduled.
+The benchmark stays a latency record. If it is ever picked up, a load test has to
+settle what the current record cannot: behaviour under concurrent readers against
+the read-only store (the R05 `mode=ro`/`NullPool` path), latency distribution
+rather than a single figure, and the point at which the search FTS5 index or the
+`SQLITE_BUSY` ceiling actually bites. Scope it against those, not against a
+headline queries-per-second number.
 
 ### H3 — Static-data default in the frontend — **closed 2026-11-22**
 `frontend/src/services/api.ts` makes `USE_STATIC_DATA = true` whenever
