@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy.exc import DatabaseError, InternalError, OperationalError
 from sqlalchemy.orm import Session
 
@@ -22,11 +21,14 @@ from src.storage import (
     open_read_only_session,
 )
 from src.cases.artifact_reader import (
+    ARTIFACT_TYPE_EXECUTION_MANIFEST,
+    ARTIFACT_TYPE_REPORT_MARKDOWN,
     ArtifactNotFound,
     ArtifactTooLarge,
     list_run_artifacts,
     read_run_artifact,
 )
+from src.cases.pipeline_status import read_pipeline_status
 from src.cases.comparison import (
     DEFAULT_COMPARISON_LIMIT,
     MAX_COMPARISON_LIMIT,
@@ -54,6 +56,7 @@ from .mappers import (
     map_capture_window,
     map_case_detail,
     map_case_list_item,
+    map_current_report,
     map_citation_detail,
     map_claim_detail,
     map_claims_overview,
@@ -62,6 +65,7 @@ from .mappers import (
     map_investigation_run_detail,
     map_investigation_run_list,
     map_monitoring_summary,
+    map_pipeline_status,
     map_review_activity,
     map_run_changes,
     map_search,
@@ -86,6 +90,7 @@ from .schemas import (
     InvestigationRunDetailDTO,
     InvestigationRunListDTO,
     MonitoringSummaryDTO,
+    PipelineStatusDTO,
     ReviewActionRequest,
     ReviewActivityDTO,
     ReviewAnnotationDTO,
@@ -873,6 +878,32 @@ def get_case_run_history(case_id: str, service: TopicCaseService = Depends(get_c
 
 
 @router.get(
+    "/api/cases/{case_id}/pipeline-status",
+    response_model=PipelineStatusDTO,
+    dependencies=[Depends(reject_snapshot_selector)],
+)
+def get_pipeline_status(
+    case_id: str,
+    limit: int = Query(default=25, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=2147483647),
+    session: Session = Depends(_historical_read_session),
+) -> PipelineStatusDTO:
+    """Bounded pointer, stage-attempt page and whole-case aggregates (A07).
+
+    One read-only transaction, one observation time; no case-detail
+    serialization, Markdown read, model startup or writer side effect. The
+    explicit limit/offset never truncate an existing response shape -- this is
+    a separate additive route.
+    """
+    payload = read_pipeline_status(
+        session, case_id=case_id, limit=limit, offset=offset
+    )
+    if payload is None:
+        raise HTTPException(status_code=404, detail=f"Case {case_id} not found")
+    return map_pipeline_status(payload)
+
+
+@router.get(
     "/api/cases/{case_id}/workflow",
     response_model=WorkflowDiagnosticsDTO,
     dependencies=[Depends(reject_snapshot_selector)],
@@ -985,9 +1016,51 @@ def get_monitoring_summary(
     return map_monitoring_summary(service.get_monitoring_summary())
 
 
+#: One uniform miss for the current report. It never carries a stored
+#: filesystem path, an OS error or a hint about which check failed.
+CURRENT_REPORT_UNAVAILABLE_DETAIL = "Report artifact not available"
+
+
 @router.get("/api/cases/{case_id}/report", dependencies=[Depends(reject_snapshot_selector)])
 def get_case_report(case_id: str, service: TopicCaseService = Depends(get_case_service)):
-    return _load_case_detail_or_404(service, case_id).tabs.report
+    payload = service.get_current_report(case_id)
+    if payload is None:
+        raise HTTPException(status_code=404, detail=f"Case {case_id} not found")
+    return map_current_report(payload)
+
+
+def _serve_current_report_artifact(
+    service: TopicCaseService, case_id: str, artifact_type: str
+) -> Response:
+    """Serve one proven current-report artifact through the frozen reader.
+
+    A legacy path-only record, a mismatched artifact kind or missing bytes is
+    the same uniform 404 with no path; an oversized file is the existing
+    ``413 too_large``. Media type, ``nosniff`` and attachment headers are the
+    frozen artifact-reader values, so current and pinned downloads agree.
+    """
+    try:
+        result = service.read_current_report_artifact(case_id, artifact_type)
+    except ArtifactTooLarge as exc:
+        raise HTTPException(
+            status_code=413, detail=ARTIFACT_TOO_LARGE_DETAIL
+        ) from exc
+    except ArtifactNotFound as exc:
+        raise HTTPException(
+            status_code=404, detail=CURRENT_REPORT_UNAVAILABLE_DETAIL
+        ) from exc
+    if result is None:
+        raise HTTPException(
+            status_code=404, detail=CURRENT_REPORT_UNAVAILABLE_DETAIL
+        )
+    download, run_id, artifact_id = result
+    return Response(
+        content=download.content,
+        media_type=download.media_type,
+        headers=_artifact_download_headers(
+            download.filename, case_id, run_id, artifact_id
+        ),
+    )
 
 
 @router.get(
@@ -997,15 +1070,10 @@ def get_case_report(case_id: str, service: TopicCaseService = Depends(get_case_s
 def download_case_report_markdown(
     case_id: str,
     service: TopicCaseService = Depends(get_case_service),
-):
-    detail = _load_raw_case_detail_or_404(service, case_id)
-    report_path = detail["case"].get("report_path")
-    if not report_path:
-        raise HTTPException(status_code=404, detail="Markdown report not found")
-    path = Path(report_path)
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="Markdown report not found")
-    return FileResponse(path, media_type="text/markdown", filename=path.name)
+) -> Response:
+    return _serve_current_report_artifact(
+        service, case_id, ARTIFACT_TYPE_REPORT_MARKDOWN
+    )
 
 
 @router.get(
@@ -1015,18 +1083,10 @@ def download_case_report_markdown(
 def download_case_report_manifest(
     case_id: str,
     service: TopicCaseService = Depends(get_case_service),
-):
-    detail = _load_raw_case_detail_or_404(service, case_id)
-    manifest_path = detail["case"].get("latest_manifest_path")
-    if manifest_path:
-        path = Path(manifest_path)
-        if path.exists():
-            return FileResponse(path, media_type="application/json", filename=path.name)
-
-    report_bundle = detail.get("report_bundle")
-    if report_bundle is not None:
-        return JSONResponse(content=json.loads(json.dumps(report_bundle, default=str)))
-    raise HTTPException(status_code=404, detail="Manifest not found")
+) -> Response:
+    return _serve_current_report_artifact(
+        service, case_id, ARTIFACT_TYPE_EXECUTION_MANIFEST
+    )
 
 
 def create_app() -> FastAPI:

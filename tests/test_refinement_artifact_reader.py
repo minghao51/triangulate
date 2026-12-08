@@ -99,6 +99,8 @@ DESCRIPTOR_FIELDS = {
     "downloadUrl",
     "recordedChecksum",
     "checksumKind",
+    # A06: recorded publication time of this artifact row (never a fetch time).
+    "publishedAt",
 }
 
 
@@ -395,6 +397,7 @@ def test_list_descriptors_are_sorted_and_path_free(client: TestClient):
         assert descriptor["displayName"] == ARTIFACT_FILENAMES[descriptor["type"]]
         assert descriptor["downloadUrl"] == download_url(descriptor["artifactId"])
         assert descriptor["checksumKind"] in {"payload_json", "unknown"}
+        assert descriptor["publishedAt"]
 
 
 def test_checksum_kind_is_honest(client: TestClient):

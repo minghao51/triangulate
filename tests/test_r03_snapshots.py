@@ -19,6 +19,8 @@ from src.storage import (
     CaseSnapshot,
     CaseStageName,
     CaseStatus,
+    Claim,
+    Event,
     InvestigationCoverage,
     InvestigationRun,
     InvestigationRunStatus,
@@ -94,6 +96,14 @@ def install_fakes(
 
     monkeypatch.setattr(service.topic_fetcher, "fetch_articles_by_topic", fake_fetch)
     monkeypatch.setattr(service.ai_workflow, "process_article", fake_process)
+
+
+def db_case(tmp_path: Path, case_id: str) -> TopicCase:
+    session = db_session(tmp_path)
+    try:
+        return session.get(TopicCase, case_id)
+    finally:
+        session.close()
 
 
 def structured_payload(
@@ -316,10 +326,18 @@ async def test_changed_claim_and_capture_are_detected(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_fallback_does_not_remove_live_claims(monkeypatch, tmp_path):
+    """A06: all-fallback work publishes nothing and removes nothing.
+
+    The run is withheld (no snapshot, no pointer change) and the stored claims
+    stay exactly as they were; a failed rerun is never allowed to look like a
+    successful re-extraction that removed claims.
+    """
     service = make_service(tmp_path)
     install_fakes(monkeypatch, service)
     case = await run_full(service, tmp_path)
     first_snapshot = snapshots(tmp_path, case.id)[0]
+    first_run = runs(tmp_path, case.id)[0]
+    published_report = db_case(tmp_path, case.id).report_path
 
     install_fakes(
         monkeypatch,
@@ -328,14 +346,84 @@ async def test_fallback_does_not_remove_live_claims(monkeypatch, tmp_path):
         outcome={"status": "fallback", "reason": "no_api_key"},
     )
     await run_full(service, tmp_path, case.id)
+    withheld = runs(tmp_path, case.id)[1]
+    assert withheld.status == InvestigationRunStatus.FAILED
+    assert withheld.coverage == InvestigationCoverage.FAILED
+    assert len(snapshots(tmp_path, case.id)) == 1
+    assert db_case(tmp_path, case.id).report_path == published_report
+    assert first_run.status == InvestigationRunStatus.SUCCEEDED
+
+    session = db_session(tmp_path)
+    try:
+        live_claims = (
+            session.execute(
+                select(Claim).join(Event, Claim.event_id == Event.id).where(
+                    Event.case_id == case.id
+                )
+            )
+            .scalars()
+            .all()
+        )
+    finally:
+        session.close()
+    assert live_claims
+    assert len(live_claims) == len(first_snapshot.payload_json["claims"])
+
+
+@pytest.mark.asyncio
+async def test_mixed_fallback_publishes_delta_without_removing_live_claims(
+    monkeypatch, tmp_path
+):
+    """A degraded (mixed) run publishes and still never infers a removal."""
+    service = make_service(tmp_path)
+    install_fakes(monkeypatch, service)
+    case = await run_full(service, tmp_path)
+    first_snapshot = snapshots(tmp_path, case.id)[0]
+
+    second_article = {
+        "url": "https://example.com/b",
+        "title": "Second article",
+        "source": "Example",
+        "published_at": "2026-03-08T13:00:00+00:00",
+        "content": "Alpha and Beta disagree again.",
+        "relevance_score": 0.8,
+    }
+    # Same valid article A (same party-workflow path, so the same stored claim)
+    # plus one article whose extraction falls back.
+    install_fakes(
+        monkeypatch,
+        service,
+        outcome={"status": "valid", "reason": "structured_output"},
+    )
+    valid_process = service.ai_workflow.process_article
+
+    async def two_article_fetch(*args, **kwargs):
+        return structured_payload(
+            articles=[ARTICLE, second_article],
+            outcomes=[{**SUCCESS_OUTCOME, "article_count": 2}],
+        )
+
+    async def mixed_process(payload):
+        if payload.get("link") == second_article["url"]:
+            return None
+        return await valid_process(payload)
+
+    monkeypatch.setattr(
+        service.topic_fetcher, "fetch_articles_by_topic", two_article_fetch
+    )
+    monkeypatch.setattr(service.ai_workflow, "process_article", mixed_process)
+    await run_full(service, tmp_path, case.id)
+
+    second_run = runs(tmp_path, case.id)[1]
+    assert second_run.status == InvestigationRunStatus.SUCCEEDED
     second_snapshot = snapshots(tmp_path, case.id)[1]
     change_types = {item["type"] for item in second_snapshot.delta_json["changes"]}
-
     assert "claim_no_longer_extracted" not in change_types
     assert second_snapshot.payload_json["claims"]
     assert len(second_snapshot.payload_json["claims"]) == len(
         first_snapshot.payload_json["claims"]
     )
+    assert second_run.coverage_details["analysis"]["coverage"] == "partial"
 
 
 @pytest.mark.asyncio

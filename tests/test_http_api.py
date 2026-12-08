@@ -44,6 +44,23 @@ class StubService:
         self.rerun_payload = None
         self.exception_payload = None
         self.annotation_payload = None
+        self.output_root = Path("/tmp/a07-stub-output")
+
+    def get_current_report(self, case_id: str):
+        if case_id != "case-1":
+            return None
+        return {
+            "status": "pending",
+            "markdownPath": None,
+            "markdownContent": None,
+            "manifestPath": None,
+            "generatingRunId": None,
+            "publishedAt": None,
+            "analysis": None,
+        }
+
+    def read_current_report_artifact(self, case_id: str, artifact_type: str):
+        return None
 
     def list_cases(self):
         case = TopicCase(

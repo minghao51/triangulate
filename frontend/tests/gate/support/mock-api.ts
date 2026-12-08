@@ -75,7 +75,9 @@ const claims = () => [
     verificationProvenance: 'unknown',
     evidence: [
       {
-        id: 'link-gate-1',
+        // The passage ``id`` is the *evidence* id (see ClaimEvidenceLinkDTO), so
+        // the corroboration graph can resolve this passage to ``ev-gate-1``.
+        id: 'ev-gate-1',
         relation: 'supports',
         confidenceScore: null,
         sourceDiversityRank: null,
@@ -431,11 +433,66 @@ export const runChangesFor = (
   };
 };
 
+/**
+ * A complete analysis observation for the seeded case (A06). Counts and reason
+ * codes are synthetic facts about the gate fixture, not a provider claim.
+ */
+export const completeAnalysis = () => ({
+  version: 'analysis-observation-v1',
+  policyVersion: 'require-usable-analysis-v1',
+  observed: true,
+  coverage: 'complete',
+  counts: {
+    requested: 1,
+    attempted: 1,
+    valid: 1,
+    validatedEmpty: 0,
+    fallback: 0,
+    unavailable: 0,
+    unknown: 0,
+    skipped: 0,
+    unattempted: 0,
+    eventsWithClaims: 1,
+    usable: 1,
+    freshClaimCount: 1,
+  },
+  reasonCodes: ['structured_output'],
+  articles: [],
+  preservedClaimCount: 0,
+  fresh: true,
+  reusedFromRunId: null,
+  exactContent: true,
+  notice: null,
+  withheld: null,
+});
+
+/** A degraded observation: one usable article, one fallback (A06). */
+export const degradedAnalysis = () => ({
+  ...completeAnalysis(),
+  coverage: 'partial',
+  counts: {
+    ...completeAnalysis().counts,
+    requested: 2,
+    attempted: 2,
+    valid: 1,
+    fallback: 1,
+    eventsWithClaims: 1,
+    usable: 1,
+  },
+  reasonCodes: ['degraded_analysis', 'no_claims_extracted', 'structured_output'],
+  preservedClaimCount: 1,
+  notice:
+    'Degraded analysis: 1 of 2 requested article(s) produced a usable extraction (valid or validated empty) and 1 did not. Claims carried forward from earlier runs are not fresh analysis of this run.',
+});
+
 const reportReady = () => ({
   status: 'generated',
   markdownPath: 'topic_report.md',
   markdownContent: SYNTHETIC_MARKDOWN,
   manifestPath: 'manifest.json',
+  generatingRunId: 'run-gate-1',
+  publishedAt: '2026-03-19T09:30:00Z',
+  analysis: completeAnalysis(),
 });
 
 export const reportPending = () => ({
@@ -443,6 +500,9 @@ export const reportPending = () => ({
   markdownPath: null,
   markdownContent: null,
   manifestPath: null,
+  generatingRunId: null,
+  publishedAt: null,
+  analysis: null,
 });
 
 const reviewActivity = () => ({
@@ -708,6 +768,47 @@ export const caseDetail = () => ({
   },
 });
 
+/**
+ * A07 bounded pipeline-status projection: the same recorded attempts as
+ * `runHistory()`, plus whole-case aggregates and one last-attempt summary per
+ * stage. The gate asserts the monitor reads this family, not the case detail.
+ */
+export const pipelineStatus = (items: ReturnType<typeof runHistory> = runHistory()) => {
+  const stages = Array.from(new Set(items.map((item) => item.stage))).map((stage) => {
+    const runs = items.filter((item) => item.stage === stage);
+    return {
+      stage,
+      attemptsTotal: runs.length,
+      latest: runs[runs.length - 1] ?? null,
+      latestDeterminable: true,
+      latestReason: null,
+    };
+  });
+  return {
+    caseId: CASE_ID,
+    observedAt: '2026-03-20T10:00:00Z',
+    pointer: {
+      currentStage: CASE_SUMMARY.stage,
+      status: CASE_SUMMARY.status,
+      updatedAt: CASE_SUMMARY.lastUpdated,
+      generatingRunId: RUN_READY.id,
+      reportPublishedAt: '2026-03-20T09:30:00Z',
+    },
+    page: { items, total: items.length, limit: 25, offset: 0, hasMore: false },
+    counts: {
+      total: items.length,
+      success: items.filter((item) => item.status === 'success').length,
+      error: items.filter((item) => item.status === 'error').length,
+      running: items.filter((item) => item.status === 'running').length,
+      pending: items.filter((item) => item.status === 'pending').length,
+      skipped: items.filter((item) => item.status === 'skipped').length,
+    },
+    stages,
+    duration: { knownCount: 0, totalMs: 0, averageMs: null },
+    observed: { latestStartedAt: '2026-03-20T09:30:00Z' },
+  };
+};
+
 const annotationCreated = () => reviewActivity().annotations[0];
 
 /**
@@ -718,6 +819,7 @@ export type MockKey =
   | 'cases'
   | 'monitoringSummary'
   | 'caseDetail'
+  | 'pipelineStatus'
   | 'claimsOverview'
   | 'evidence'
   | 'evidenceDetail'
@@ -756,6 +858,7 @@ const defaults = (): Record<MockKey, unknown> => ({
     evaluation: { avg_overall_score: null },
   },
   caseDetail: caseDetail(),
+  pipelineStatus: pipelineStatus(),
   claimsOverview: { claims: claims(), narratives: narratives() },
   evidence: evidence(),
   evidenceDetail: evidenceDetailFor('exact'),
@@ -843,6 +946,7 @@ const defaults = (): Record<MockKey, unknown> => ({
       downloadUrl: `/api/cases/${CASE_ID}/investigation-runs/${RUN_READY.id}/artifacts/art-gate-markdown`,
       recordedChecksum: null,
       checksumKind: 'unknown',
+      publishedAt: '2026-03-19T09:30:00Z',
     },
     {
       artifactId: 'art-gate-json',
@@ -851,6 +955,16 @@ const defaults = (): Record<MockKey, unknown> => ({
       downloadUrl: `/api/cases/${CASE_ID}/investigation-runs/${RUN_READY.id}/artifacts/art-gate-json`,
       recordedChecksum: 'payload-checksum-gate',
       checksumKind: 'payload_json',
+      publishedAt: '2026-03-19T09:30:00Z',
+    },
+    {
+      artifactId: 'art-gate-manifest',
+      type: 'execution_manifest',
+      displayName: 'manifest.json',
+      downloadUrl: `/api/cases/${CASE_ID}/investigation-runs/${RUN_READY.id}/artifacts/art-gate-manifest`,
+      recordedChecksum: 'manifest-checksum-gate',
+      checksumKind: 'payload_json',
+      publishedAt: '2026-03-19T09:30:00Z',
     },
   ],
   runArtifactDownload: SYNTHETIC_MARKDOWN,
@@ -875,6 +989,8 @@ export interface MockOptions {
 export interface ApiAuditEntry {
   method: string;
   path: string;
+  /** Raw query string (including ``?``) so a test can assert page inputs. */
+  search: string;
 }
 
 /** Map a request to a logical key; `null` means "not a mocked API path". */
@@ -904,6 +1020,7 @@ function logicalKey(method: string, path: string): MockKey | null {
   if (rest === 'parties') return 'parties';
   if (rest === 'timeline') return 'timeline';
   if (rest === 'run-history') return 'runHistory';
+  if (rest === 'pipeline-status') return 'pipelineStatus';
   if (rest === 'investigation-runs') return 'investigationRuns';
   if (/^investigation-runs\/[^/]+\/changes$/.test(rest)) return 'runChanges';
   if (/^investigation-runs\/[^/]+$/.test(rest)) return 'investigationRun';
@@ -987,7 +1104,7 @@ export async function installApiMock(
     const request = route.request();
     const url = new URL(request.url());
     const method = request.method();
-    audit.push({ method, path: url.pathname });
+    audit.push({ method, path: url.pathname, search: url.search });
 
     const key = logicalKey(method, url.pathname);
     if (!key) {
@@ -1006,7 +1123,15 @@ export async function installApiMock(
     if (override?.delayMs) {
       await new Promise((resolve) => setTimeout(resolve, override.delayMs));
     }
-    const body = override && 'body' in override ? override.body : bodies[key];
+    let body = override && 'body' in override ? override.body : bodies[key];
+    // A test that only overrides the recorded attempts still gets a coherent
+    // bounded projection: the monitor has one read, so the mock derives it.
+    if (key === 'pipelineStatus' && !options.overrides?.pipelineStatus) {
+      const runOverride = options.overrides?.runHistory;
+      if (runOverride && 'body' in runOverride) {
+        body = pipelineStatus(runOverride.body as ReturnType<typeof runHistory>);
+      }
+    }
     return fulfil(route, key, body, override?.status ?? 200);
   });
 

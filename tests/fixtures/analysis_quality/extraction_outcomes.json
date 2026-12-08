@@ -1,0 +1,201 @@
+{
+  "version": "analysis-quality-eval-v1",
+  "category": "extraction_outcome",
+  "limits": [
+    "A policy regression set, not a live provider quality measurement.",
+    "Every case is a hand-labelled expectation over deterministic in-process inputs; no model, provider or network call is made.",
+    "A green run proves the recorded policy, not that a real collector extracts these articles correctly."
+  ],
+  "cases": [
+    {
+      "id": "valid_empty_is_a_usable_result",
+      "label": "Validated empty extraction (human label: usable, zero claims)",
+      "article_scope": {
+        "selectedCount": 1,
+        "exactContent": true
+      },
+      "events": [
+        {
+          "case_article_id": "art-1",
+          "claims": [],
+          "extraction_outcome": {
+            "status": "empty",
+            "reason": "explicit_empty_list"
+          }
+        }
+      ],
+      "expected": {
+        "coverage": "complete",
+        "usable": 1,
+        "validatedEmpty": 1,
+        "fallback": 0,
+        "withhold": false,
+        "reasonCodes": [
+          "explicit_empty_list"
+        ]
+      }
+    },
+    {
+      "id": "fallback_is_not_a_usable_result",
+      "label": "Synthetic fallback extraction (human label: unusable)",
+      "article_scope": {
+        "selectedCount": 1,
+        "exactContent": true
+      },
+      "events": [
+        {
+          "case_article_id": "art-1",
+          "claims": [],
+          "extraction_outcome": {
+            "status": "fallback",
+            "reason": "no_claims_extracted"
+          }
+        }
+      ],
+      "expected": {
+        "coverage": "none",
+        "usable": 0,
+        "fallback": 1,
+        "withhold": true,
+        "reasonCodes": [
+          "no_claims_extracted",
+          "no_usable_analysis"
+        ],
+        "validatedEmpty": 0
+      }
+    },
+    {
+      "id": "mixed_publishes_degraded",
+      "label": "One valid and one unavailable article (human label: degraded but usable)",
+      "article_scope": {
+        "selectedCount": 2,
+        "exactContent": true
+      },
+      "events": [
+        {
+          "case_article_id": "art-1",
+          "claims": [
+            {
+              "claim": "Alpha signed the deal."
+            }
+          ],
+          "extraction_outcome": {
+            "status": "valid",
+            "reason": "structured_output"
+          }
+        },
+        {
+          "case_article_id": "art-2",
+          "claims": [],
+          "extraction_outcome": {
+            "status": "unavailable",
+            "reason": "provider_unavailable"
+          }
+        }
+      ],
+      "expected": {
+        "coverage": "partial",
+        "usable": 1,
+        "validatedEmpty": 0,
+        "fallback": 0,
+        "withhold": false,
+        "reasonCodes": [
+          "degraded_analysis",
+          "provider_unavailable",
+          "structured_output"
+        ]
+      }
+    },
+    {
+      "id": "legacy_without_outcome_is_unknown",
+      "label": "Claims supplied without any recorded outcome (human label: unknown provenance)",
+      "article_scope": {
+        "selectedCount": 1,
+        "exactContent": true
+      },
+      "events": [
+        {
+          "case_article_id": "art-1",
+          "claims": [
+            {
+              "claim": "Beta denied it."
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "coverage": "unknown",
+        "usable": 0,
+        "fallback": 0,
+        "withhold": false,
+        "reasonCodes": [
+          "analysis_unobserved"
+        ],
+        "validatedEmpty": 0
+      }
+    },
+    {
+      "id": "preserved_claims_are_not_fresh",
+      "label": "Fallback run over a case that already stored a claim (human label: unusable, carried forward)",
+      "article_scope": {
+        "selectedCount": 1,
+        "exactContent": true
+      },
+      "preserved_claim_count": 3,
+      "events": [
+        {
+          "case_article_id": "art-1",
+          "claims": [],
+          "extraction_outcome": {
+            "status": "fallback",
+            "reason": "no_claims_extracted"
+          }
+        }
+      ],
+      "expected": {
+        "coverage": "none",
+        "usable": 0,
+        "fallback": 1,
+        "withhold": true,
+        "reasonCodes": [
+          "no_claims_extracted",
+          "no_usable_analysis"
+        ],
+        "validatedEmpty": 0
+      }
+    },
+    {
+      "id": "unattempted_scope_is_not_a_success",
+      "label": "Two requested articles, one attempted (human label: incomplete attempt)",
+      "article_scope": {
+        "selectedCount": 2,
+        "exactContent": true
+      },
+      "events": [
+        {
+          "case_article_id": "art-1",
+          "claims": [
+            {
+              "claim": "Alpha signed the deal."
+            }
+          ],
+          "extraction_outcome": {
+            "status": "valid",
+            "reason": "structured_output"
+          }
+        }
+      ],
+      "expected": {
+        "coverage": "partial",
+        "usable": 1,
+        "fallback": 0,
+        "withhold": false,
+        "reasonCodes": [
+          "degraded_analysis",
+          "structured_output"
+        ],
+        "validatedEmpty": 0
+      }
+    }
+  ]
+}

@@ -19,31 +19,21 @@ vi.mock('../services/api', () => apiMocks);
 // that fires the real click callback with the stable entity IDs only.
 vi.mock('../components/data-visualization/NetworkGraph', () => ({
   NetworkGraph: ({
-    claims,
-    evidence,
-    parties,
+    model,
     onNodeClick,
   }: {
-    claims: Claim[];
-    evidence: Evidence[];
-    parties: Party[];
+    model: { nodes: { id: string; entityId: string; nodeType: 'claim' | 'evidence' | 'party' }[] };
+    selectedNodeId?: string | null;
     onNodeClick?: (nodeId: string, nodeType: 'claim' | 'evidence' | 'party') => void;
   }) => (
     <div>
       Network graph rendered
-      {claims.map((claim) => (
-        <button key={`claim-${claim.id}`} onClick={() => onNodeClick?.(claim.id, 'claim')}>
-          {`node claim ${claim.id}`}
-        </button>
-      ))}
-      {evidence.map((item) => (
-        <button key={`evidence-${item.id}`} onClick={() => onNodeClick?.(item.id, 'evidence')}>
-          {`node evidence ${item.id}`}
-        </button>
-      ))}
-      {parties.map((party) => (
-        <button key={`party-${party.id}`} onClick={() => onNodeClick?.(party.id, 'party')}>
-          {`node party ${party.id}`}
+      {model.nodes.map((node) => (
+        <button
+          key={node.id}
+          onClick={() => onNodeClick?.(node.entityId, node.nodeType)}
+        >
+          {`node ${node.nodeType} ${node.entityId}`}
         </button>
       ))}
     </div>

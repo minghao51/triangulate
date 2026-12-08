@@ -21,6 +21,7 @@ import {
   getSnapshotComparison,
 } from '../../services/api';
 import { isNotFound } from '../../services/api-error';
+import { investigationRunsKey } from '../../services/query-keys';
 import {
   CHANGES_MODE_AD_HOC,
   buildChangesUrl,
@@ -1371,7 +1372,7 @@ export const ChangesTab: React.FC<ChangesTabProps> = ({ caseId }) => {
   );
 
   const runsQuery = useQuery({
-    queryKey: ['investigation-runs', caseId],
+    queryKey: investigationRunsKey(caseId, { limit: RUN_LIST_LIMIT, offset: 0 }),
     queryFn: () => getInvestigationRuns(caseId, { limit: RUN_LIST_LIMIT }),
     // The ad-hoc comparison does not read grouped runs; the recorded view is the
     // only consumer, so switching mode never pins a run into an ad-hoc URL.

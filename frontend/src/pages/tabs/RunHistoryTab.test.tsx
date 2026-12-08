@@ -325,3 +325,359 @@ describe('current-only historical boundary', () => {
     expect(screen.getByTestId('location').textContent).toBe('/cases/case-1/run-history');
   });
 });
+
+// ---------------------------------------------------------------------------
+// A04 — reader quality: statuses, durations, exact time, grouped loading,
+// pagination and explicit (never inferred) linkage.
+// ---------------------------------------------------------------------------
+
+describe('RunHistoryTab status, duration and time truthfulness', () => {
+  it('renders success, error, running, pending, skipped and unknown distinctly', async () => {
+    apiMocks.getRunHistoryForCase.mockResolvedValue([
+      makeRun('st-1', { status: 'success' }),
+      makeRun('st-2', { status: 'error' }),
+      makeRun('st-3', { status: 'running' }),
+      makeRun('st-4', { status: 'pending' }),
+      makeRun('st-5', { status: 'skipped' }),
+      makeRun('st-6', { status: 'some_new_status' as never }),
+    ]);
+
+    const { container } = renderRuns('case-1');
+    await waitFor(() => expect(container.querySelector('[data-run-status]')).not.toBeNull());
+
+    const kinds = Array.from(container.querySelectorAll('[data-run-status]')).map((element) =>
+      element.getAttribute('data-run-status')
+    );
+    expect(kinds).toEqual(['success', 'error', 'running', 'pending', 'skipped', 'unknown']);
+
+    for (const label of ['Succeeded', 'Error', 'Running', 'Pending', 'Skipped', 'Unknown status']) {
+      expect(screen.getAllByText(label).length).toBeGreaterThan(0);
+    }
+
+    // The unknown raw status is preserved as a detail, never silently dropped.
+    expect(container.textContent).toContain('some_new_status');
+    // Only the recorded error is painted with the error tone.
+    expect(container.querySelectorAll('[data-run-status].history-status--error')).toHaveLength(1);
+    expect(container.querySelector('[data-run-status="skipped"]')?.className).not.toContain(
+      'history-status--error'
+    );
+    expect(container.querySelector('[data-run-status="unknown"]')?.className).not.toContain(
+      'history-status--error'
+    );
+  });
+
+  it('shows a recorded message as a detail rather than as the status', async () => {
+    apiMocks.getRunHistoryForCase.mockResolvedValue([
+      makeRun('msg-1', { status: 'error', message: 'parse failure: no date' }),
+    ]);
+
+    const { container } = renderRuns('case-1');
+    await screen.findByText('RETRIEVE');
+
+    const status = container.querySelector('[data-run-status="error"]');
+    expect(status?.textContent).toContain('Error');
+    expect(status?.textContent).not.toContain('parse failure');
+
+    const detail = container.querySelector('[data-run-detail="msg-1"]');
+    expect(detail?.textContent).toContain('parse failure: no date');
+    expect(detail?.hasAttribute('title') || detail?.tagName === 'DETAILS').toBe(true);
+  });
+
+  it('renders recorded zero, missing and invalid durations differently', async () => {
+    apiMocks.getRunHistoryForCase.mockResolvedValue([
+      makeRun('dur-zero', { durationMs: 0 }),
+      makeRun('dur-missing', { durationMs: null }),
+      makeRun('dur-bad', { durationMs: -5 }),
+      makeRun('dur-inf', { durationMs: Number.POSITIVE_INFINITY }),
+    ]);
+
+    const { container } = renderRuns('case-1');
+    await waitFor(() => expect(container.querySelector('[data-duration-for]')).not.toBeNull());
+
+    const cell = (id: string) => container.querySelector(`[data-duration-for="${id}"]`);
+    expect(cell('dur-zero')?.getAttribute('data-duration-kind')).toBe('zero');
+    expect(cell('dur-zero')?.textContent).toBe('0.00s');
+    expect(cell('dur-missing')?.getAttribute('data-duration-kind')).toBe('missing');
+    expect(cell('dur-missing')?.textContent).toBe('Not recorded');
+    expect(cell('dur-bad')?.getAttribute('data-duration-kind')).toBe('invalid');
+    expect(cell('dur-bad')?.textContent).toBe('Invalid duration');
+    expect(cell('dur-inf')?.getAttribute('data-duration-kind')).toBe('invalid');
+    expect(container.textContent).not.toMatch(/NaN|Infinity/);
+  });
+
+  it('renders an exact machine time plus readable local time', async () => {
+    apiMocks.getRunHistoryForCase.mockResolvedValue([makeRun('time-1')]);
+
+    const { container } = renderRuns('case-1');
+    await screen.findByText('RETRIEVE');
+
+    const time = container.querySelector('time[datetime="2026-03-19T10:00:00.000Z"]');
+    expect(time).not.toBeNull();
+    expect(time?.textContent).toContain(
+      new Date('2026-03-19T10:00:00Z').toLocaleString()
+    );
+    // The exact UTC value is reachable as text, not only in a tooltip.
+    expect(container.textContent).toContain('2026-03-19T10:00:00.000Z');
+  });
+
+  it('does not crash on invalid legacy timestamps and labels them invalid', async () => {
+    apiMocks.getRunHistoryForCase.mockResolvedValue([
+      makeRun('bad-1', { timestamp: 'not-a-date' }),
+      makeRun('bad-2', { timestamp: '2026-13-45T99:99:99Z' }),
+      makeRun('bad-3', { timestamp: null }),
+    ]);
+
+    const { container } = renderRuns('case-1');
+
+    // The stable rows still render; the bad timestamps are labelled, not guessed.
+    expect(await screen.findAllByText('Invalid recorded time')).toHaveLength(2);
+    expect(container.textContent).toContain('not-a-date');
+    expect(container.textContent).not.toContain('Invalid Date');
+    expect(container.querySelector('[data-time-kind="missing"]')).not.toBeNull();
+  });
+});
+
+describe('RunHistoryTab grouped-run loading, ordering and pagination', () => {
+  const PAGE = 25;
+  const pageOfRuns = (from: number, count: number) =>
+    Array.from({ length: count }, (_, index) =>
+      makeGroupedRun({ id: `grouped-${from + index}`, sequence: from + index })
+    );
+
+  it('distinguishes grouped loading from an empty grouped list', async () => {
+    apiMocks.getRunHistoryForCase.mockResolvedValue([makeRun('run-1')]);
+    let resolveGrouped: (value: InvestigationRunList) => void = () => {};
+    apiMocks.getInvestigationRuns.mockReturnValue(
+      new Promise<InvestigationRunList>((resolve) => {
+        resolveGrouped = resolve;
+      })
+    );
+
+    const { container } = renderRuns('case-1');
+
+    expect(
+      await screen.findByText(/Loading grouped investigation runs/i)
+    ).toBeDefined();
+    expect(
+      screen.queryByText('No grouped investigation runs have been recorded for this case.')
+    ).toBeNull();
+    expect(container.querySelector('[data-grouped-state="loading"]')).not.toBeNull();
+
+    await (async () => resolveGrouped(groupedList([])))();
+
+    expect(
+      await screen.findByText('No grouped investigation runs have been recorded for this case.')
+    ).toBeDefined();
+    expect(container.querySelector('[data-grouped-state="empty"]')).not.toBeNull();
+    expect(container.querySelector('[data-grouped-state="loading"]')).toBeNull();
+  });
+
+  it('orders grouped runs by recorded sequence, never by array position', async () => {
+    apiMocks.getRunHistoryForCase.mockResolvedValue([makeRun('run-1')]);
+    // Deliberately out of order: the reader orders by the recorded sequence.
+    apiMocks.getInvestigationRuns.mockResolvedValue({
+      items: pageOfRuns(1, 3).reverse(),
+      total: 3,
+      limit: PAGE,
+      offset: 0,
+      hasMore: false,
+    });
+
+    const { container } = renderRuns('case-1');
+    await screen.findByText(/Showing grouped runs 1–3 of 3/i);
+
+    const sequences = Array.from(
+      container.querySelectorAll('[data-grouped-sequence]')
+    ).map((element) => Number(element.getAttribute('data-grouped-sequence')));
+    expect(sequences).toEqual([3, 2, 1]);
+  });
+
+  it('pages older grouped runs with the existing limit/offset API', async () => {
+    apiMocks.getRunHistoryForCase.mockResolvedValue([makeRun('run-1')]);
+    apiMocks.getInvestigationRuns.mockResolvedValueOnce({
+      items: pageOfRuns(36, 25),
+      total: 60,
+      limit: PAGE,
+      offset: 0,
+      hasMore: true,
+    });
+
+    renderRuns('case-1');
+
+    expect(await screen.findByText(/Showing grouped runs 1–25 of 60/i)).toBeDefined();
+    expect(apiMocks.getInvestigationRuns).toHaveBeenCalledWith('case-1', {
+      limit: PAGE,
+      offset: 0,
+    });
+    expect(
+      (screen.getByRole('button', { name: /previous page of grouped runs/i }) as HTMLButtonElement)
+        .disabled
+    ).toBe(true);
+
+    apiMocks.getInvestigationRuns.mockResolvedValueOnce({
+      items: pageOfRuns(11, 25),
+      total: 60,
+      limit: PAGE,
+      offset: 25,
+      hasMore: true,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /next page of grouped runs/i }));
+
+    expect(await screen.findByText(/Showing grouped runs 26–50 of 60/i)).toBeDefined();
+    expect(apiMocks.getInvestigationRuns).toHaveBeenLastCalledWith('case-1', {
+      limit: PAGE,
+      offset: 25,
+    });
+  });
+
+  it('uses independent query keys that include the page inputs', async () => {
+    apiMocks.getRunHistoryForCase.mockResolvedValue([makeRun('run-1')]);
+    apiMocks.getInvestigationRuns.mockResolvedValue({
+      items: pageOfRuns(1, 3),
+      total: 3,
+      limit: PAGE,
+      offset: 0,
+      hasMore: false,
+    });
+
+    const queryClient = newClient();
+    renderRuns('case-1', queryClient);
+
+    await screen.findByText(/Showing grouped runs 1–3 of 3/i);
+
+    const cached = queryClient
+      .getQueryCache()
+      .getAll()
+      .filter((query) => query.queryKey[0] === 'investigation-runs');
+    expect(cached).toHaveLength(1);
+    expect(cached[0].queryKey).toEqual([
+      'investigation-runs',
+      'case-1',
+      { limit: PAGE, offset: 0 },
+    ]);
+  });
+
+  it('clamps the page into range when the recorded total shrinks', async () => {
+    apiMocks.getRunHistoryForCase.mockResolvedValue([makeRun('run-1')]);
+    apiMocks.getInvestigationRuns.mockResolvedValueOnce({
+      items: pageOfRuns(6, 25),
+      total: 30,
+      limit: PAGE,
+      offset: 0,
+      hasMore: true,
+    });
+    renderRuns('case-1');
+
+    await screen.findByText(/Showing grouped runs 1–25 of 30/i);
+    apiMocks.getInvestigationRuns.mockResolvedValueOnce({
+      items: pageOfRuns(1, 5),
+      total: 30,
+      limit: PAGE,
+      offset: 25,
+      hasMore: false,
+    });
+    fireEvent.click(screen.getByRole('button', { name: /next page of grouped runs/i }));
+    await screen.findByText(/Showing grouped runs 26–30 of 30/i);
+
+    // The recorded total shrank: page 2 no longer exists, so it clamps to page 1.
+    apiMocks.getInvestigationRuns.mockResolvedValue({
+      items: pageOfRuns(1, 3),
+      total: 3,
+      limit: PAGE,
+      offset: 0,
+      hasMore: false,
+    });
+    fireEvent.click(screen.getByRole('button', { name: /refresh grouped runs/i }));
+
+    expect(await screen.findByText(/Showing grouped runs 1–3 of 3/i)).toBeDefined();
+    expect(apiMocks.getInvestigationRuns).toHaveBeenLastCalledWith('case-1', {
+      limit: PAGE,
+      offset: 0,
+    });
+  });
+
+  it('resets the page when the selected case changes', async () => {
+    apiMocks.getRunHistoryForCase.mockResolvedValue([makeRun('run-1')]);
+    apiMocks.getInvestigationRuns.mockResolvedValue({
+      items: pageOfRuns(6, 25),
+      total: 60,
+      limit: PAGE,
+      offset: 0,
+      hasMore: true,
+    });
+
+    const queryClient = newClient();
+    const result = renderRuns('case-1', queryClient);
+    await screen.findByText(/Showing grouped runs 1–25 of 60/i);
+
+    apiMocks.getInvestigationRuns.mockResolvedValueOnce({
+      items: pageOfRuns(11, 25),
+      total: 60,
+      limit: PAGE,
+      offset: 25,
+      hasMore: true,
+    });
+    fireEvent.click(screen.getByRole('button', { name: /next page of grouped runs/i }));
+    await screen.findByText(/Showing grouped runs 26–50 of 60/i);
+
+    apiMocks.getInvestigationRuns.mockResolvedValueOnce({
+      items: pageOfRuns(1, 2),
+      total: 2,
+      limit: PAGE,
+      offset: 0,
+      hasMore: false,
+    });
+
+    result.rerender(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={['/cases/case-b/run-history']}>
+          <RunHistoryTab caseId="case-b" />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    expect(await screen.findByText(/Showing grouped runs 1–2 of 2/i)).toBeDefined();
+    expect(apiMocks.getInvestigationRuns).toHaveBeenLastCalledWith('case-b', {
+      limit: PAGE,
+      offset: 0,
+    });
+  });
+
+  it('never pairs a stage attempt with a grouped run without an explicit association', async () => {
+    apiMocks.getRunHistoryForCase.mockResolvedValue([
+      makeRun('stage-attempt-0001', { stage: 'RETRIEVE' }),
+    ]);
+    apiMocks.getInvestigationRuns.mockResolvedValue(
+      groupedList([makeGroupedRun({ id: 'grouped-run-0002', sequence: 2 })])
+    );
+
+    const { container } = renderRuns('case-1');
+
+    const groupedSection = await screen.findByRole('region', {
+      name: 'Grouped investigation runs',
+    });
+
+    expect(groupedSection.textContent).not.toMatch(/groups the stage attempts below it/i);
+    expect(groupedSection.textContent).toMatch(/does not expose an explicit association/i);
+    // No row or link claims a stage attempt belongs to this grouped run.
+    expect(container.querySelector('[data-stage-attempt-of]')).toBeNull();
+    expect(screen.queryByText(/stage attempt 1 of grouped run/i)).toBeNull();
+  });
+
+  it('gives narrow readers a named, focusable scroll region with a visible cue', async () => {
+    apiMocks.getRunHistoryForCase.mockResolvedValue([makeRun('run-1')]);
+
+    const { container } = renderRuns('case-1');
+    await screen.findByText('RETRIEVE');
+
+    const region = container.querySelector('[data-scroll-region="stage-attempts"]');
+    expect(region).not.toBeNull();
+    expect(region?.getAttribute('role')).toBe('region');
+    expect(region?.getAttribute('aria-label')).toMatch(/stage attempts/i);
+    expect(region?.getAttribute('tabindex')).toBe('0');
+    expect(container.querySelector('[data-scroll-cue="stage-attempts"]')?.textContent).toMatch(
+      /scroll/i
+    );
+  });
+});

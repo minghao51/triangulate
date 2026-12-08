@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useCallback, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import Card, { CardBody, CardHeader, CardTitle } from '../components/design-system/Card';
 import './OperatorLaunchGuide.css';
 
@@ -10,6 +11,10 @@ import './OperatorLaunchGuide.css';
  * case creation, ingestion, reruns, search-index rebuilds and writer recovery
  * are CLI-only. Nothing here claims notifications, scheduling, RBAC or
  * deployment control.
+ *
+ * The copy action copies the exact documented command. It adds no browser
+ * action that could create a case or start a pipeline: creating and running
+ * happen in the CLI, and the browser only reads the recorded result.
  */
 
 const WRITE_SURFACE = [
@@ -51,6 +56,99 @@ const WORKFLOW_STEPS = [
   'Review recorded status, counts, exceptions and outputs in the web interface.',
   'Resolve exceptions, record review decisions and write annotations — the three POST families above.',
 ];
+
+type CopyState = 'idle' | 'copied' | 'manual';
+
+interface CliCommandProps {
+  command: string;
+  purpose: string;
+}
+
+const COPIED_MESSAGE = 'Copied the exact command to the clipboard.';
+const MANUAL_MESSAGE =
+  'Clipboard unavailable — the exact command is selected below; press Ctrl+C (⌘C on macOS) to copy it.';
+
+/**
+ * One documented command with its copy action.
+ *
+ * When the clipboard API is missing or refuses, the command text is selected so
+ * the operator can copy it manually, and the reason is announced in a
+ * `role="status"` line. Feedback never claims a copy that did not happen.
+ */
+const CliCommand: React.FC<CliCommandProps> = ({ command, purpose }) => {
+  const [copyState, setCopyState] = useState<CopyState>('idle');
+  const codeRef = useRef<HTMLElement | null>(null);
+
+  /** Select the rendered command text; returns false when selection is blocked. */
+  const selectCommandText = useCallback((): boolean => {
+    const node = codeRef.current;
+    if (!node) return false;
+    try {
+      const selection = window.getSelection();
+      if (!selection) return false;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const handleCopy = useCallback(async () => {
+    const clipboard = typeof navigator === 'undefined' ? undefined : navigator.clipboard;
+    try {
+      if (!clipboard || typeof clipboard.writeText !== 'function') {
+        throw new Error('Clipboard API unavailable');
+      }
+      await clipboard.writeText(command);
+      setCopyState('copied');
+    } catch {
+      selectCommandText();
+      setCopyState('manual');
+    }
+  }, [command, selectCommandText]);
+
+  return (
+    <div className="operator-guide-command">
+      <pre className="operator-command">
+        <code ref={codeRef}>{command}</code>
+      </pre>
+      <div className="operator-guide-command-actions">
+        <button
+          type="button"
+          className="operator-copy-button"
+          aria-label={`Copy command: ${command}`}
+          onClick={() => {
+            void handleCopy();
+          }}
+        >
+          {copyState === 'copied' ? 'Copied' : 'Copy command'}
+        </button>
+        <button
+          type="button"
+          className="operator-copy-button operator-copy-button--secondary"
+          aria-label={`Select command: ${command}`}
+          onClick={() => {
+            setCopyState(selectCommandText() ? 'manual' : 'idle');
+          }}
+        >
+          Select text
+        </button>
+      </div>
+      <p className="operator-guide-note">{purpose}</p>
+      {copyState !== 'idle' ? (
+        <p
+          className={`operator-copy-status operator-copy-status--${copyState}`}
+          role="status"
+        >
+          {copyState === 'copied' ? COPIED_MESSAGE : MANUAL_MESSAGE}
+        </p>
+      ) : null}
+    </div>
+  );
+};
 
 const OperatorLaunchGuide: React.FC = () => (
   <div className="operator-guide">
@@ -99,17 +197,36 @@ const OperatorLaunchGuide: React.FC = () => (
 
     <Card className="glass-panel">
       <CardHeader>
+        <CardTitle>Next action</CardTitle>
+      </CardHeader>
+      <CardBody>
+        <div className="operator-next-action" data-testid="operator-next-action">
+          <ol className="operator-guide-list">
+            <li>
+              Create the case and run the pipeline <strong>in the CLI</strong>, using the exact
+              command below. Nothing on this page starts a run from the browser.
+            </li>
+            <li>
+              After the CLI recorded the run, open{' '}
+              <strong>Case Explorer</strong> to read its recorded progress, exceptions and
+              outputs.
+            </li>
+          </ol>
+          <Link className="operator-next-action-link" to="/cases">
+            Open Case Explorer
+          </Link>
+        </div>
+      </CardBody>
+    </Card>
+
+    <Card className="glass-panel">
+      <CardHeader>
         <CardTitle>CLI Commands</CardTitle>
       </CardHeader>
       <CardBody>
         <div className="operator-guide-commands">
           {CLI_COMMANDS.map((item) => (
-            <div key={item.command} className="operator-guide-command">
-              <pre className="operator-command">
-                <code>{item.command}</code>
-              </pre>
-              <p className="operator-guide-note">{item.purpose}</p>
-            </div>
+            <CliCommand key={item.command} command={item.command} purpose={item.purpose} />
           ))}
         </div>
       </CardBody>

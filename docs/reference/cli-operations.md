@@ -31,6 +31,39 @@ uv run triangulate run-pipeline
 
 Use `monitor --start` for a recurring local loop and `run-pipeline` for a single monitor-oriented pass.
 
+Both classify every topic by the grouped investigation run that invocation
+created, so a completed command is never mistaken for a usable result:
+
+- `run-pipeline` exits **0** when every topic succeeded or paused at an
+  intentional gate (a valid empty topic list is an explicitly reported no-op),
+  **1** when any topic failed or was interrupted, and **2** for unusable
+  configuration (missing/unreadable/malformed `topics.yaml`, a non-list `topics`,
+  a non-mapping entry, a blank `query`, or an unusable runtime `config.toml`:
+  missing, unreadable, malformed TOML, a non-table `[ai]`/`[database]` section, or
+  a non-string/unsupported `[database].path`). Configuration is validated
+  read-only before any database is created or migrated, so it cannot leave a
+  partially executed cycle; a genuine storage/runtime failure while initializing
+  the service is an invocation failure (**1**), never a configuration error.
+- A failure is isolated per topic: later topics still run. An explicit
+  interruption (`interrupted` grouped-run status or a competing interrupt
+  writer) stops the cycle so later topics are not started and the topic is not
+  silently retried.
+- The recurring loop logs an ordinary per-topic or cycle failure and keeps its
+  schedule; `Ctrl-C` still stops it cleanly (`Monitor stopped`) and does not
+  become a topic failure.
+- Add `--json` to `run-pipeline` for a documented machine summary on stdout with
+  diagnostics on stderr; see [`./cli.md`](./cli.md).
+
+**Operator compatibility note:** `run-pipeline` previously printed
+`Pipeline complete for N case(s)` and exited 0 even when a persisted topic run
+had failed, and `monitor --start` exited 0 when its config file was missing.
+Scripts that treated exit 0 as success now see 1 (topic failure) or 2
+(configuration). `fetch-topic` and a completed `case rerun` are unchanged and
+still exit 0 with the persisted status printed. A `case rerun` that is rejected
+before creating an invocation (missing/stale checkpoint, unsatisfied manual
+gate, unsupported flag combination, or a conflicting writer) prints the reason
+and exits 1.
+
 ### 3. Ingest and Process External Material
 
 ```bash
@@ -47,11 +80,24 @@ These commands feed the durable intake queue and process saved captures through 
 uv run triangulate cases
 uv run triangulate case show <case-id>
 uv run triangulate case review <case-id> --decision approve
+uv run triangulate case rerun <case-id> --resume
+uv run triangulate case rerun <case-id> --replay --from investigate
 uv run triangulate case rerun <case-id> --from retrieve
 uv run triangulate case exception <case-id> <exception-id> --action resolve
 ```
 
 Use these commands for operator control after a case already exists.
+
+`case rerun` has three intents. `--resume` (the service default when no stage is
+given) continues at the first failed/interrupted stage of the latest invocation,
+or at the stage after a recorded manual gate; a safe-mode gate is refused while
+open exceptions remain. `--replay --from STAGE` reuses the recorded inputs of an
+explicit stage, including the ordered TRIAGE article selection. The historical
+`--from STAGE` form (default `retrieve`) is an explicit recompute: new parameters
+and a new selection; a request at `investigate` is extended back to `triage` and
+both stages are printed. Every invocation keeps its own ID, attempts, fencing,
+terminal state and report directory. See
+[`../architecture/20261204-rerun-scope-contract.md`](../architecture/20261204-rerun-scope-contract.md).
 
 `case review --decision` accepts `approve`, `reject`, `defer`,
 `action_required` and `exception`. `defer` is a **case-level acknowledgement**:

@@ -31,6 +31,11 @@ The active documentation tree is organized by purpose instead of by date.
 - [Evidence workbench specification](plans/20261114-evidence-workbench-specification.md): proposed feature behavior, storage/API contracts, safety and acceptance criteria
 - [DeepSeek v4.1 worker plan](plans/20261114-evidence-workbench-worker-plan.md): dependency-ordered implementation tickets and review gates; B00/B01/B02/B03/E01–E04/P01–P03/R01–R04 accepted; S01/S02/V01 delivered, reviewed, verified and pushed as `dca1691` (§7 final entries; status updated 2026-11-22)
 
+## Current implementation handoffs (2026-12-04)
+
+- [Application audit remediation specification](plans/20261204-application-audit-remediation-specification.md): proposed pickup order and nine agent handoffs for pipeline, web, release verification, and the separate shared-deployment decision.
+- [Rerun scope contract (A05)](architecture/20261204-rerun-scope-contract.md): implemented-unverified resume/replay/recompute intent, stage selection, checkpoint-lineage and article-scope proof rules, and the additive run-metadata keys frozen for A06.
+
 ## Active Docs
 
 - [`getting-started/`](getting-started/quickstart.md): setup, local environment, and first run

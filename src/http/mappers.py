@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from src.storage import TopicCase
 from src.storage.models import verification_status_value
 
 from .schemas import (
+    AnalysisObservationDTO,
     ArbiterReasoningDTO,
     AutomationMode,
     CaseBanner,
@@ -50,8 +50,15 @@ from .schemas import (
     OsintArtifactDTO,
     PartyConsensusDTO,
     PartyDTO,
+    PipelineCountsDTO,
+    PipelineDurationDTO,
+    PipelineObservedDTO,
+    PipelinePageDTO,
+    PipelinePointerDTO,
+    PipelineStatusDTO,
     ReportDTO,
     RunHistoryItemDTO,
+    StageAttemptSummaryDTO,
     PublisherCountDTO,
     SourceDependencyGroupDTO,
     SourceMemberDTO,
@@ -583,15 +590,6 @@ def _map_narrative_with_claims(
     )
 
 
-def _load_report_content(path: str | None) -> str | None:
-    if not path:
-        return None
-    report_path = Path(path)
-    if not report_path.exists():
-        return None
-    return report_path.read_text(encoding="utf-8")
-
-
 def _extract_all_sources(detail: dict[str, Any]) -> set[str]:
     sources: set[str] = set()
     for article in detail.get("articles", []):
@@ -599,6 +597,88 @@ def _extract_all_sources(detail: dict[str, Any]) -> set[str]:
         if source:
             sources.add(source)
     return sources
+
+
+def _map_report(detail: dict[str, Any]) -> ReportDTO:
+    """Current report plus its recorded provenance (A06/A07).
+
+    The full case-detail payload carries no report body: ``markdownContent`` is
+    only served by the dedicated report reader, which resolves proven bytes
+    through the frozen artifact reader. A legacy path-only report leaves all
+    provenance unknown, and this mapper never substitutes another run's bytes.
+    """
+    case = detail["case"]
+    provenance = case.get("report_provenance") or {}
+    analysis = provenance.get("analysis")
+    return ReportDTO(
+        status="generated" if case.get("report_path") else "pending",
+        markdownPath=case.get("report_path"),
+        markdownContent=None,
+        manifestPath=case.get("latest_manifest_path"),
+        generatingRunId=provenance.get("generatingRunId"),
+        publishedAt=provenance.get("publishedAt"),
+        analysis=(
+            AnalysisObservationDTO(**analysis) if isinstance(analysis, dict) else None
+        ),
+    )
+
+
+def map_current_report(payload: dict[str, Any]) -> ReportDTO:
+    """The dedicated current-report reader payload to the frozen report DTO.
+
+    ``markdownContent`` arrives already bounded and provenance-checked (or
+    ``None``); this mapper performs no filesystem access and adds no field.
+    """
+    analysis = payload.get("analysis")
+    return ReportDTO(
+        status=payload["status"],
+        markdownPath=payload.get("markdownPath"),
+        markdownContent=payload.get("markdownContent"),
+        manifestPath=payload.get("manifestPath"),
+        generatingRunId=payload.get("generatingRunId"),
+        publishedAt=payload.get("publishedAt"),
+        analysis=(
+            AnalysisObservationDTO(**analysis) if isinstance(analysis, dict) else None
+        ),
+    )
+
+
+def map_pipeline_status(payload: dict[str, Any]) -> PipelineStatusDTO:
+    """Map the bounded pipeline-status projection; no page/total mixing."""
+    pointer = payload["pointer"]
+    page = payload["page"]
+    counts = payload["counts"]
+    duration = payload["duration"]
+    observed = payload["observed"]
+    return PipelineStatusDTO(
+        caseId=payload["caseId"],
+        observedAt=payload["observedAt"],
+        pointer=PipelinePointerDTO(**pointer),
+        page=PipelinePageDTO(
+            items=[_map_run_history(item) for item in page["items"]],
+            total=page["total"],
+            limit=page["limit"],
+            offset=page["offset"],
+            hasMore=page["hasMore"],
+        ),
+        counts=PipelineCountsDTO(**counts),
+        stages=[
+            StageAttemptSummaryDTO(
+                stage=item["stage"],
+                attemptsTotal=item["attemptsTotal"],
+                latest=(
+                    _map_run_history(item["latest"])
+                    if item.get("latest")
+                    else None
+                ),
+                latestDeterminable=item["latestDeterminable"],
+                latestReason=item.get("latestReason"),
+            )
+            for item in payload["stages"]
+        ],
+        duration=PipelineDurationDTO(**duration),
+        observed=PipelineObservedDTO(**observed),
+    )
 
 
 def map_case_detail(detail: dict[str, Any]) -> CaseDetailResponse:
@@ -681,12 +761,7 @@ def map_case_detail(detail: dict[str, Any]) -> CaseDetailResponse:
                     for item in workflow.get("agent_outputs", [])
                 ],
             ),
-            report=ReportDTO(
-                status="generated" if detail["case"].get("report_path") else "pending",
-                markdownPath=detail["case"].get("report_path"),
-                markdownContent=_load_report_content(detail["case"].get("report_path")),
-                manifestPath=detail["case"].get("latest_manifest_path"),
-            ),
+            report=_map_report(detail),
         ),
     )
 
@@ -1166,6 +1241,7 @@ def map_artifact_descriptor(payload: dict[str, Any]) -> ArtifactDescriptorDTO:
         downloadUrl=payload["downloadUrl"],
         recordedChecksum=payload.get("recordedChecksum"),
         checksumKind=payload["checksumKind"],
+        publishedAt=payload.get("publishedAt"),
     )
 
 

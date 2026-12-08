@@ -1,12 +1,11 @@
 import { test, expect, type Locator, type Page } from '@playwright/test';
 import {
   CASE_ID,
-  CASE_SUMMARY,
-  caseDetail,
   comparisonFor,
   evidenceDetailFor,
   assertNoForeignNetwork,
   installApiMock,
+  pipelineStatus,
   reportPending,
   runChangesFor,
   runHistory,
@@ -389,7 +388,7 @@ const states: StateCell[] = [
   {
     id: 'report-download-error',
     path: `/cases/${CASE_ID}/report`,
-    overrides: { reportMarkdown: { status: 500, body: 'gate download failed' } },
+    overrides: { runArtifactDownload: { status: 500, body: 'gate download failed' } },
     setup: async (page) => {
       await page.getByTestId('report-download-markdown').click();
     },
@@ -429,8 +428,15 @@ const states: StateCell[] = [
     id: 'pipeline-unrecorded',
     path: `/cases/${CASE_ID}/pipeline`,
     overrides: {
-      caseDetail: {
-        body: { ...caseDetail(), case: { ...CASE_SUMMARY, stage: null } },
+      pipelineStatus: {
+        body: {
+          ...pipelineStatus(),
+          pointer: {
+            ...pipelineStatus().pointer,
+            currentStage: null,
+            status: 'discovering',
+          },
+        },
       },
     },
     marker: (page) => page.locator('[data-state="pipeline-unrecorded"]').first(),

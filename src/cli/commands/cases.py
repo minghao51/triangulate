@@ -3,19 +3,105 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
 
 import typer
+import yaml
 from rich.console import Console
 from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
-from src.runtime import build_case_service
+from src.cases.service import _bounded_error_message
+from src.runtime import build_case_service, load_runtime_config
+from src.settings import resolve_database_path
 from src.storage import CaseStageName, CaseStatus, CaseWriterConflict, get_database
 from src.storage.write_guard import claim_case_ownership, new_writer_token, release_case_ownership, validate_case_ownership
 
+logger = logging.getLogger(__name__)
 console = Console()
+
+
+class TopicsConfigError(Exception):
+    """A topic configuration that cannot produce a valid topic list."""
+
+
+class RuntimeConfigError(Exception):
+    """Runtime configuration that cannot be used to build the case service."""
+
+
+def preflight_runtime_config(config_path: Path = Path("config.toml")) -> None:
+    """Validate runtime configuration without creating or opening storage.
+
+    ``build_case_service`` reads the same file and then initializes and migrates
+    storage, so a malformed TOML document or a non-table section would otherwise
+    surface only after a database file exists. This check is deliberately
+    read-only: it parses the document and resolves the database path lexically,
+    and never creates, opens or migrates a database.
+    """
+    try:
+        config = load_runtime_config(config_path)
+    except FileNotFoundError as exc:
+        raise RuntimeConfigError(str(exc)) from exc
+    except (OSError, ValueError) as exc:  # unreadable file or malformed TOML
+        raise RuntimeConfigError(f"Runtime configuration is unusable: {exc}") from exc
+    for section in ("ai", "database"):
+        value = config.get(section)
+        if value is not None and not isinstance(value, dict):
+            raise RuntimeConfigError(
+                f"Runtime configuration [{section}] must be a table"
+            )
+    database = config.get("database") or {}
+    path = database.get("path")
+    if path is not None and not isinstance(path, str):
+        raise RuntimeConfigError(
+            "Runtime configuration [database].path must be a string"
+        )
+    try:
+        resolve_database_path(path)
+    except ValueError as exc:
+        raise RuntimeConfigError(
+            f"Runtime configuration [database].path is unusable: {exc}"
+        ) from exc
+
+
+def load_topics_config(topics_path: Path) -> list[dict]:
+    """Read a topics file into a validated, ordered topic list.
+
+    Missing, unreadable, malformed or non-mapping configuration is rejected here,
+    before any service or database work, so a bad file cannot cause a partial run.
+    A valid empty list is a real no-op for the caller to report.
+    """
+    if not topics_path.exists():
+        raise TopicsConfigError(f"Config file not found: {topics_path}")
+    try:
+        with open(topics_path) as handle:
+            config = yaml.safe_load(handle)
+    except (OSError, yaml.YAMLError) as exc:
+        raise TopicsConfigError(f"Could not read config {topics_path}: {exc}") from exc
+    if config is None:
+        return []
+    if not isinstance(config, dict):
+        raise TopicsConfigError(
+            f"{topics_path} must contain a mapping with a 'topics' list"
+        )
+    topics = config.get("topics", [])
+    if topics is None:
+        return []
+    if not isinstance(topics, list):
+        raise TopicsConfigError(f"{topics_path}: 'topics' must be a list")
+    normalized: list[dict] = []
+    for index, topic in enumerate(topics, start=1):
+        if not isinstance(topic, dict):
+            raise TopicsConfigError(f"{topics_path}: topic #{index} must be a mapping")
+        query = topic.get("query")
+        if not isinstance(query, str) or not query.strip():
+            raise TopicsConfigError(
+                f"{topics_path}: topic #{index} needs a non-empty 'query'"
+            )
+        normalized.append(topic)
+    return normalized
 
 
 def cmd_rebuild_case_search(case_id: str) -> None:
@@ -254,23 +340,82 @@ def cmd_review_case(
 def cmd_rerun_case(
     case_id: str,
     *,
-    from_stage: str,
+    from_stage: str | None = None,
+    resume: bool = False,
+    replay: bool = False,
     output: Path = Path("./output"),
 ) -> None:
-    """Rerun an existing case from a specific stage."""
+    """Resume, replay, or recompute an existing case.
+
+    No intent flag keeps the existing recompute behavior of ``--from`` (default
+    ``retrieve``). ``--resume`` derives the stage from the preceding invocation;
+    ``--replay`` requires an explicit ``--from`` and reuses its recorded inputs.
+    """
+    if resume and replay:
+        console.print("[red]Choose either --resume or --replay, not both[/red]")
+        raise typer.Exit(code=1)
+
+    intent = "resume" if resume else "replay" if replay else "recompute"
+    stage: CaseStageName | None = None
+    if not resume:
+        stage_name = from_stage or (None if replay else "retrieve")
+        if stage_name is None:
+            console.print("[red]A replay needs an explicit --from STAGE[/red]")
+            raise typer.Exit(code=1)
+        try:
+            stage = CaseStageName[stage_name.upper()]
+        except KeyError:
+            console.print(
+                f"[red]Unknown stage: {stage_name}; expected one of "
+                "bootstrap, retrieve, triage, investigate, arbitrate, report"
+                "[/red]"
+            )
+            raise typer.Exit(code=1) from None
+
     service = build_case_service(output)
-    stage = CaseStageName[from_stage.upper()]
     try:
         case = asyncio.run(
-            service.rerun_case(case_id, start_stage=stage, output_dir=output)
+            service.rerun_case(
+                case_id, start_stage=stage, intent=intent, output_dir=output
+            )
         )
     except CaseWriterConflict as exc:
         console.print(f"[red]{exc}[/red]")
-        return
+        raise typer.Exit(code=1) from exc
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
     console.print(
         f"[green]Case {case.id} rerun complete[/green] "
         f"({case.status.value} / {case.current_stage.value if case.current_stage else 'n/a'})"
     )
+    runs = service.get_investigation_runs(case.id, limit=1) or {}
+    items = runs.get("items") or []
+    if not items:
+        return
+    detail = service.get_investigation_run(case.id, items[0]["id"]) or {}
+    coverage = detail.get("coverageDetails") or {}
+    scope = coverage.get("articleScope") or {}
+    scope_count = coverage.get("scopeCount")
+    console.print(
+        f"Intent: {coverage.get('intent') or intent} | "
+        f"requested: {coverage.get('declaredStartStage') or '-'} | "
+        f"effective: {coverage.get('effectiveStartStage') or '-'} | "
+        f"scope: {scope_count if scope_count is not None else 'n/a'}"
+    )
+    if scope and scope.get("exactContent") is False:
+        console.print(
+            "[yellow]Exact article content could not be proven. Planned ids: "
+            f"{', '.join(scope.get('plannedArticleIds') or []) or 'none'}; "
+            f"mismatched: {', '.join(scope.get('mismatchedArticleIds') or []) or 'none'}"
+            "[/yellow]"
+        )
+    if scope.get("stale"):
+        console.print(
+            "[yellow]The recorded TRIAGE selection predates a later retrieval; "
+            "newer articles were not included. Recompute from RETRIEVE to "
+            "widen the scope.[/yellow]"
+        )
 
 
 def cmd_case_exception_action(
@@ -445,23 +590,22 @@ def cmd_monitor_cases(
 ) -> None:
     """Run the recurring topic monitor loop."""
     import time
-    import yaml
-
-    if not topics_config.exists():
-        console.print(f"[red]Config file not found: {topics_config}[/red]")
-        return
 
     try:
-        with open(topics_config) as handle:
-            config = yaml.safe_load(handle) or {}
-    except (OSError, yaml.YAMLError) as exc:
-        console.print(f"[red]Could not read config {topics_config}: {exc}[/red]")
-        return
+        topics = load_topics_config(topics_config)
+    except TopicsConfigError as exc:
+        console.print(str(exc), style="red", markup=False)
+        raise typer.Exit(code=2) from exc
 
-    topics = config.get("topics", [])
     if not topics:
         console.print("[yellow]No topics configured[/yellow]")
         return
+
+    try:
+        preflight_runtime_config()
+    except RuntimeConfigError as exc:
+        console.print(str(exc), style="red", markup=False)
+        raise typer.Exit(code=2) from exc
 
     service = build_case_service(output)
     console.print(
@@ -469,10 +613,25 @@ def cmd_monitor_cases(
     )
     try:
         while True:
-            cases = asyncio.run(service.run_monitor_cycle(topics, output_root=output))
-            console.print(
-                f"[green]Completed monitor cycle for {len(cases)} case(s)[/green]"
-            )
+            try:
+                report = asyncio.run(
+                    service.run_monitor_cycle_report(topics, output_root=output)
+                )
+            except Exception as exc:  # noqa: BLE001 - keep scheduling later cycles
+                # A cycle-level failure is logged and the loop keeps its schedule;
+                # it is never reported as a completed cycle.
+                logger.warning("Monitor cycle failed: %s", _bounded_error_message(exc))
+                console.print(
+                    f"Monitor cycle failed: {_bounded_error_message(exc)}",
+                    style="red",
+                    markup=False,
+                )
+            else:
+                console.print(
+                    f"[green]Completed monitor cycle:[/green] {report.summary_line()}"
+                )
+                for line in report.diagnostic_lines():
+                    console.print(line, style="yellow", markup=False)
             time.sleep(max(interval, 1) * 60)
     except KeyboardInterrupt:
         console.print("\n[yellow]Monitor stopped[/yellow]")

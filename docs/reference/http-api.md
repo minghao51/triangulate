@@ -92,6 +92,7 @@ GET /api/cases/{case_id}/exceptions
 GET /api/cases/{case_id}/parties
 GET /api/cases/{case_id}/timeline
 GET /api/cases/{case_id}/run-history
+GET /api/cases/{case_id}/pipeline-status       -> PipelineStatusDTO
 GET /api/cases/{case_id}/workflow              -> WorkflowDiagnosticsDTO
 GET /api/cases/{case_id}/report
 GET /api/cases/{case_id}/review-activity       -> ReviewActivityDTO
@@ -99,6 +100,36 @@ GET /api/cases/{case_id}/review-activity       -> ReviewActivityDTO
 
 The review-activity reader returns the case's annotations plus its audit
 entries, newest first, with no pagination. Unknown case → 404.
+
+The report reader keeps its `status`/`markdownPath`/`markdownContent`/
+`manifestPath` fields and adds recorded provenance: `generatingRunId` (the
+grouped run that published the artifact the case points at), `publishedAt` (that
+artifact row's recorded time) and `analysis` (the publishing run's versioned
+analysis observation). All three are `null` for a legacy path-only record, and
+the read never substitutes a nearby run or the client's fetch time.
+`markdownContent` is populated only from the proven run's checked
+`report_markdown` artifact (bounded, sanitized); a legacy record leaves it
+`null`. The full case-detail payload does not embed Markdown at all
+(`tabs.report.markdownContent` is `null` there), so a run-history read performs
+no report IO. See the
+[report provenance contract](../architecture/20261205-report-provenance-contract.md#a07-resolution--bounded-reads-and-current-report-artifacts).
+
+### Pipeline status (A07)
+
+```text
+GET /api/cases/{case_id}/pipeline-status?limit=25&offset=0 -> PipelineStatusDTO
+```
+
+One read-only transaction returns `{caseId, observedAt, pointer, page, counts,
+stages, duration, observed}`. `limit` is 1..100 (default 25) and `offset` ≥ 0.
+The page is ordered deterministically (`started_at DESC, id DESC`); `counts` and
+`duration` are whole-case aggregates, never page counts. `stages[]` gives one
+row per recorded stage with `attemptsTotal`, the latest attempt and
+`latestDeterminable`/`latestReason` (`missing_timestamp` or
+`conflicting_tie`) so a paged list never hides or guesses a stage's last
+attempt. Unknown case → 404; `snapshotId`/`snapshot_id` → 422; an unusable store
+→ the same sanitized 503 as the historical readers. It performs no case-detail
+serialization, Markdown read, model startup or write.
 
 ### Entity Detail Readers
 
@@ -231,7 +262,10 @@ conflated. Only `report_markdown`, `report_json` and `execution_manifest` are
 eligible; temporary/unpublished stage attempts never are.
 
 The list is a JSON array sorted by type then artifact ID. Each descriptor is
-`{artifactId, type, displayName, downloadUrl, recordedChecksum, checksumKind}`:
+`{artifactId, type, displayName, downloadUrl, recordedChecksum, checksumKind,
+publishedAt}` (`publishedAt` is the recorded publication time of that artifact
+row — never a client fetch time, see the
+[report provenance contract](../architecture/20261205-report-provenance-contract.md)):
 `displayName` is the fixed published filename, `downloadUrl` is a relative API
 URL, and **no filesystem path is ever exposed**. `recordedChecksum` is the
 writer's canonical JSON **payload** checksum — not a checksum of the file bytes;
@@ -404,14 +438,19 @@ intake, evaluation) across all cases (`src/http/app.py:641-646`).
 
 ```text
 GET /api/cases/{case_id}/report/markdown       -> text/markdown file
-GET /api/cases/{case_id}/report/manifest       -> application/json file or inline bundle
+GET /api/cases/{case_id}/report/manifest       -> application/json file
 ```
 
-- `report/markdown` streams the case's Markdown report file; no stored report or
-  missing file → 404 (`src/http/app.py:653-669`).
-- `report/manifest` streams `latest_manifest_path` when present; otherwise falls
-  back to the inline `report_bundle` object; neither → 404
-  (`src/http/app.py:671-689`).
+Both resolve the current report's proven `generatingRunId` and serve that run's
+owned artifact through the frozen artifact reader (containment, `O_NOFOLLOW`,
+regular-file/`fstat`, 50 MiB cap, sanitized uniform miss). Media types and
+attachment/nosniff headers are unchanged. A legacy path-only record, a
+missing/unreadable file or a mismatched artifact kind → `404
+{"detail":"Report artifact not available"}` (no filesystem path); a file above
+50 MiB → `413 {"detail":"too_large"}`. There is no inline-bundle or
+`latest_manifest_path` fallback. The operator remedy for a legacy record is
+`uv run triangulate case rerun <case-id> --replay --from report`. GETs are
+read-only and never create, repair or republish a file.
 
 ### Review mutation POSTs (the narrow exception)
 

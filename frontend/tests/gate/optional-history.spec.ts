@@ -98,9 +98,10 @@ test.describe('F21 optional history', () => {
 
     const list = page.getByTestId('report-artifact-list');
     await expect(list).toBeVisible();
-    await expect(page.getByTestId('report-artifact')).toHaveCount(2);
+    await expect(page.getByTestId('report-artifact')).toHaveCount(3);
     await expect(list.getByText('topic_report.md', { exact: true })).toBeVisible();
     await expect(list.getByText('topic_analysis.json', { exact: true })).toBeVisible();
+    await expect(list.getByText('manifest.json', { exact: true })).toBeVisible();
 
     // Honest checksum labelling: a recorded payload checksum, never file proof.
     await expect(list.getByText('Recorded payload checksum').first()).toBeVisible();
@@ -142,7 +143,7 @@ test.describe('F21 optional history', () => {
     await expect(missing).toBeVisible();
     await expect(missing).not.toContainText(/latest|most recent|nearby run/i);
     // The descriptor list is still exactly the pinned run's artifacts.
-    await expect(page.getByTestId('report-artifact')).toHaveCount(2);
+    await expect(page.getByTestId('report-artifact')).toHaveCount(3);
     await captureCell(page, test.info().project.name, 'optional-artifact-missing');
   });
 

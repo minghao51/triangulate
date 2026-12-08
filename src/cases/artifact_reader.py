@@ -165,7 +165,197 @@ def _descriptor(artifact: CaseArtifact, case_id: str, run_id: str) -> dict[str, 
         "downloadUrl": _download_url(case_id, run_id, artifact.id),
         "recordedChecksum": artifact.checksum,
         "checksumKind": _checksum_kind(artifact),
+        # A06/A07: the recorded publication time of *this* artifact row. It is
+        # the writer's insert time, not a client fetch time and not a claim that
+        # the bytes on disk are byte-identical.
+        "publishedAt": artifact.created_at.isoformat() if artifact.created_at else None,
     }
+
+
+def _as_int(value: Any) -> int:
+    """Coerce one SQL aggregate value (int or NULL) to a bounded count."""
+    return int(value) if isinstance(value, (int, float)) else 0
+
+
+def read_report_provenance(session: Session, case: TopicCase) -> dict[str, Any]:
+    """Recorded provenance of the report the case currently points at.
+
+    This is the single derivation shared by the case reader and the narrow
+    current-report reader (A06). Lineage is proven from stored rows only: the
+    published artifact whose recorded path is the current ``report_path`` links
+    to its ``CaseStageRun`` and therefore to its grouped ``InvestigationRun``. A
+    missing row, a wrong-case run or a run that did not end ``SUCCEEDED`` yields
+    all-``None``; nothing is borrowed from a nearby or latest run.
+    """
+    provenance: dict[str, Any] = {
+        "generatingRunId": None,
+        "publishedAt": None,
+        "analysis": None,
+    }
+    report_path = case.report_path
+    if not report_path:
+        return provenance
+    # The newest artifact at this exact recorded path is the only candidate. If
+    # its lineage is incomplete or its run did not succeed, the answer stays
+    # unknown -- an older row at the same path is never substituted.
+    latest_artifact_id = (
+        select(CaseArtifact.id)
+        .where(
+            CaseArtifact.case_id == case.id,
+            CaseArtifact.path == report_path,
+        )
+        .order_by(CaseArtifact.created_at.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    row = session.execute(
+        select(
+            InvestigationRun.id,
+            InvestigationRun.coverage_details,
+            CaseArtifact.created_at,
+        )
+        .select_from(CaseArtifact)
+        .join(CaseStageRun, CaseArtifact.stage_run_id == CaseStageRun.id)
+        .join(
+            InvestigationRun,
+            CaseStageRun.investigation_run_id == InvestigationRun.id,
+        )
+        .where(
+            CaseArtifact.id == latest_artifact_id,
+            CaseArtifact.case_id == case.id,
+            CaseStageRun.case_id == case.id,
+            InvestigationRun.case_id == case.id,
+            InvestigationRun.status == InvestigationRunStatus.SUCCEEDED,
+        )
+    ).first()
+    if row is None:
+        return provenance
+    run_id, coverage_details, created_at = row
+    analysis = (coverage_details or {}).get("analysis")
+    return {
+        "generatingRunId": run_id,
+        "publishedAt": created_at.isoformat() if created_at else None,
+        "analysis": analysis if isinstance(analysis, dict) else None,
+    }
+
+
+def find_current_report_artifact(
+    session: Session, case: TopicCase, artifact_type: str
+) -> tuple[str, CaseArtifact] | None:
+    """The proven owning run and one artifact of the requested kind, or ``None``.
+
+    The generating run is resolved from the stored lineage only (the artifact
+    whose recorded path is exactly ``case.report_path``, whose owning staged run
+    belongs to a ``SUCCEEDED`` grouped run of this case). The requested artifact
+    must then be owned by that same run and carry the requested stored kind. A
+    path-only legacy record, a failed run, a wrong-case run, a mismatched kind
+    or a missing sibling artifact yields ``None`` and the caller reports
+    unavailable. No filesystem path is accepted from a request.
+    """
+    provenance = read_report_provenance(session, case)
+    run_id = provenance["generatingRunId"]
+    if not run_id:
+        return None
+    artifact = (
+        session.execute(
+            select(CaseArtifact)
+            .join(CaseStageRun, CaseArtifact.stage_run_id == CaseStageRun.id)
+            .where(
+                CaseArtifact.case_id == case.id,
+                CaseStageRun.case_id == case.id,
+                CaseStageRun.investigation_run_id == run_id,
+                CaseArtifact.artifact_type == artifact_type,
+            )
+            .order_by(CaseArtifact.created_at.desc(), CaseArtifact.id.desc())
+        )
+        .scalars()
+        .first()
+    )
+    if artifact is None:
+        return None
+    return run_id, artifact
+
+
+def read_current_report_document(
+    session: Session,
+    *,
+    case_id: str,
+    output_root: Path,
+    cwd: Path | None = None,
+) -> dict[str, Any] | None:
+    """The current report's stored identity plus bounded, proven preview bytes.
+
+    ``markdownContent`` is populated only through :func:`read_run_artifact`, so
+    it inherits the same containment, symlink, regular-file, size and sanitized
+    error policy as a frozen download. A legacy path-only record (or missing,
+    oversized, non-UTF-8 bytes) leaves the content ``None``; the stored path
+    fields are unchanged for compatibility and are not served as bytes.
+    """
+    case = session.get(TopicCase, case_id)
+    if case is None:
+        return None
+    provenance = read_report_provenance(session, case)
+    content: str | None = None
+    if provenance["generatingRunId"] is not None:
+        found = find_current_report_artifact(
+            session, case, ARTIFACT_TYPE_REPORT_MARKDOWN
+        )
+        if found is not None:
+            run_id, artifact = found
+            try:
+                download = read_run_artifact(
+                    session,
+                    case_id=case.id,
+                    run_id=run_id,
+                    artifact_id=artifact.id,
+                    output_root=output_root,
+                    cwd=cwd,
+                )
+                content = download.content.decode("utf-8")
+            except (ArtifactNotFound, ArtifactTooLarge, UnicodeDecodeError):
+                content = None
+    return {
+        "status": "generated" if case.report_path else "pending",
+        "markdownPath": case.report_path,
+        "markdownContent": content,
+        "manifestPath": case.latest_manifest_path,
+        **provenance,
+    }
+
+
+def read_current_report_artifact(
+    session: Session,
+    *,
+    case_id: str,
+    artifact_type: str,
+    output_root: Path,
+    cwd: Path | None = None,
+) -> tuple[ArtifactDownload, str, str] | None:
+    """Checked bytes of the current report artifact of one allowlisted kind.
+
+    Returns ``(download, run_id, artifact_id)`` so a route can reuse the
+    uniform attachment headers, or ``None`` when provenance is not demonstrable
+    or the kind is not the proven artifact. Missing/oversized/unreadable bytes
+    raise the reader's existing uniform exceptions.
+    """
+    if artifact_type not in ALLOWED_ARTIFACT_TYPES:
+        return None
+    case = session.get(TopicCase, case_id)
+    if case is None:
+        return None
+    found = find_current_report_artifact(session, case, artifact_type)
+    if found is None:
+        return None
+    run_id, artifact = found
+    download = read_run_artifact(
+        session,
+        case_id=case.id,
+        run_id=run_id,
+        artifact_id=artifact.id,
+        output_root=output_root,
+        cwd=cwd,
+    )
+    return download, run_id, artifact.id
 
 
 def _published_run(session: Session, case_id: str, run_id: str) -> InvestigationRun | None:

@@ -387,3 +387,97 @@
     font-size: 0.8125rem;
     color: var(--text-primary);
 }
+
+/* ---------------------------------------------------------------------------
+   A06 — publication provenance of the current report
+   --------------------------------------------------------------------------- */
+
+.report-provenance {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    padding: 0.875rem 1rem;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+}
+
+.report-provenance__title {
+    margin: 0;
+    font-size: 0.9375rem;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.report-provenance__facts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    gap: 0.5rem 1rem;
+    margin: 0;
+}
+
+.report-provenance__fact {
+    display: flex;
+    flex-direction: column;
+    gap: 0.125rem;
+    min-width: 0;
+}
+
+.report-provenance__fact dt {
+    font-size: 0.75rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-secondary);
+}
+
+.report-provenance__fact dd {
+    margin: 0;
+    font-size: 0.875rem;
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+}
+
+.report-provenance__analysis {
+    display: flex;
+    flex-direction: column;
+    gap: 0.375rem;
+    padding-top: 0.5rem;
+    border-top: 1px solid var(--border-subtle);
+}
+
+.report-provenance__analysis-header {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.report-provenance__analysis-label {
+    font-size: 0.75rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-secondary);
+}
+
+.report-provenance__counts,
+.report-provenance__note,
+.report-provenance__notice {
+    margin: 0;
+    font-size: 0.8125rem;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+}
+
+.report-provenance__notice {
+    padding: 0.5rem 0.75rem;
+    border-left: 3px solid var(--warning, #d97706);
+    background: var(--bg-elevated, var(--bg-surface));
+    color: var(--text-primary);
+    font-weight: 500;
+}
+
+.report-provenance__newer {
+    padding: 0.5rem 0.75rem;
+    border-left: 3px solid var(--danger, #dc2626);
+    background: var(--bg-elevated, var(--bg-surface));
+    font-size: 0.8125rem;
+    color: var(--text-primary);
+}

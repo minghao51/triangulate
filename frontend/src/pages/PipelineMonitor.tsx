@@ -2,42 +2,39 @@ import React, { useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import type { RunHistoryItem } from '../types/backend-models';
-import { getCaseDetail, getRunHistoryForCase } from '../services/api';
+import { getPipelineStatus } from '../services/api';
+import { pipelineStatusKey } from '../services/query-keys';
 import { PipelineFlow } from '../components/data-visualization/PipelineFlow';
 import Card, { CardHeader, CardTitle, CardBody } from '../components/design-system/Card';
 import Button from '../components/design-system/Button';
 import Badge from '../components/design-system/Badge';
 import { useVisibleRefetchInterval } from '../components/design-system/reader-polling';
+import RecordedTimeLabel from '../components/design-system/RecordedTimeLabel';
+import {
+  describeRecordedDuration,
+  describeRunStatus,
+} from '../components/design-system/recorded-values';
 import './PipelineMonitor.css';
 
 /**
  * Pipeline monitor.
  *
- * Shows only persisted case state and saved stage-attempt history. The read API
+ * One bounded `pipeline-status` read carries the case pointer, one explicit page
+ * of recorded stage attempts, whole-case aggregates and one honest last-attempt
+ * summary per stage. It is read-only: the route never builds a case detail,
+ * reads a Markdown report, starts a model or writes anything. The read API
  * exposes no live log/event stream, so this page never renders a synthetic log
- * timeline or claims "real-time" execution. Every history-derived value is
- * withheld while history is loading or unavailable.
+ * timeline or claims "real-time" execution.
  */
+
+const STAGE_PAGE_SIZE = 25;
 
 const isValidDuration = (value: number | null | undefined): value is number =>
   value !== null && value !== undefined && Number.isFinite(value) && value >= 0;
 
-const formatDuration = (durationMs: number | null): string => {
-  // A recorded zero-duration attempt is real data, not a missing value.
-  if (durationMs === null || durationMs === undefined) return 'Not recorded';
-  if (!Number.isFinite(durationMs) || durationMs < 0) return 'Invalid duration';
-  return `${(durationMs / 1000).toFixed(2)}s`;
-};
-
-const averageDuration = (runs: RunHistoryItem[]): string => {
-  // Only known, finite, non-negative durations feed the average; 0 is valid.
-  const recorded = runs.map((run) => run.durationMs).filter(isValidDuration);
-
-  if (recorded.length === 0) return 'Not recorded';
-  const total = recorded.reduce((sum, value) => sum + value, 0);
-  const average = total / recorded.length;
-  if (!Number.isFinite(average)) return 'Not recorded';
-  return `${(average / 1000).toFixed(2)}s`;
+const formatAverage = (value: number | null | undefined): string => {
+  if (!isValidDuration(value)) return 'Not recorded';
+  return `${(value / 1000).toFixed(2)}s`;
 };
 
 const statusColor = (status: RunHistoryItem['status']): string => {
@@ -52,65 +49,68 @@ const statusColor = (status: RunHistoryItem['status']): string => {
 const PipelineMonitor: React.FC = () => {
   const { id } = useParams<{ id: string }>();
   const [autoRefresh, setAutoRefresh] = useState(true);
-  // One 5 s budget shared by both reads, cancelled while the tab is hidden and
-  // switched off entirely when the operator unchecks polling.
+  // Page state is scoped to the case: a case change derives page 1 without an
+  // extra request, and a shrunk total clamps the page back into range.
+  const [pageState, setPageState] = useState({ caseId: id, page: 0 });
+  const requestedPage = pageState.caseId === id ? pageState.page : 0;
+  const offset = requestedPage * STAGE_PAGE_SIZE;
+
+  // One 5 s budget, cancelled while the tab is hidden and switched off entirely
+  // when the operator unchecks polling.
   const pollInterval = useVisibleRefetchInterval(5000, autoRefresh);
 
   const {
-    data: caseData,
-    isLoading: caseLoading,
-    error: caseError,
-    refetch: refetchCase,
-    isFetching: caseFetching,
-    dataUpdatedAt: caseUpdatedAt,
+    data,
+    isLoading,
+    error,
+    refetch,
+    isFetching,
+    dataUpdatedAt,
   } = useQuery({
-    queryKey: ['case-detail', id],
-    queryFn: () => getCaseDetail(id!),
+    queryKey: pipelineStatusKey(id ?? '', { limit: STAGE_PAGE_SIZE, offset }),
+    queryFn: () => getPipelineStatus(id!, { limit: STAGE_PAGE_SIZE, offset }),
     enabled: !!id,
     refetchInterval: pollInterval,
   });
 
-  const {
-    data: runHistory,
-    isLoading: historyLoading,
-    error: historyError,
-    refetch: refetchHistory,
-  } = useQuery({
-    queryKey: ['run-history', id],
-    queryFn: () => getRunHistoryForCase(id!),
-    enabled: !!id,
-    refetchInterval: pollInterval,
-  });
-
-  // History-derived values are only published for a successful, available read.
-  const historyAvailable = !historyLoading && !historyError && runHistory !== undefined;
-  const recordedRuns = runHistory ?? [];
+  // A read is only "available" when it returned data and the latest attempt did
+  // not fail. Data retained after a failed poll is stale, never current.
+  const available = data !== undefined && !error;
+  const stale = data !== undefined && (error !== undefined || pollInterval === false);
   const unknownValue = '—';
 
-  const currentStage = caseData?.case?.stage ?? null;
+  const pointer = data?.pointer;
+  const currentStage = pointer?.currentStage ?? null;
+  const recordedRuns = data?.page.items ?? [];
+  const totalAttempts = data?.counts.total ?? null;
+  const knownTotal = totalAttempts ?? null;
+  const pageCount =
+    knownTotal === null ? null : Math.max(1, Math.ceil(knownTotal / STAGE_PAGE_SIZE));
+  const safePage =
+    pageCount === null ? requestedPage : Math.min(requestedPage, pageCount - 1);
+  const shownFrom = safePage * STAGE_PAGE_SIZE;
+
+  if (safePage !== requestedPage && id) {
+    setPageState({ caseId: id, page: safePage });
+  }
+
+  const goToPage = (page: number) =>
+    setPageState({ caseId: id, page: Math.max(0, page) });
 
   // "Last fetched" is the client's own request time. "Last observed" is the
-  // newest timestamp recorded on a saved attempt — a server-side fact.
+  // newest attempt timestamp the server recorded, independent of this page.
   const lastFetched =
-    Number.isFinite(caseUpdatedAt) && caseUpdatedAt > 0
-      ? new Date(caseUpdatedAt).toLocaleTimeString()
+    Number.isFinite(dataUpdatedAt) && dataUpdatedAt > 0
+      ? new Date(dataUpdatedAt).toLocaleTimeString()
       : '—';
-  const observedTimestamps = recordedRuns
-    .map((run) => (run.timestamp ? Date.parse(run.timestamp) : Number.NaN))
-    .filter((value) => Number.isFinite(value));
-  const hasUnparseableObserved =
-    historyAvailable &&
-    recordedRuns.some((run) => run.timestamp && !Number.isFinite(Date.parse(run.timestamp)));
-  const lastObserved = !historyAvailable
+  const observedAt = data?.observed.latestStartedAt
+    ? new Date(data.observed.latestStartedAt)
+    : null;
+  const lastObserved = !available
     ? unknownValue
-    : hasUnparseableObserved
-      ? 'Unknown (unparseable recorded timestamp)'
-      : observedTimestamps.length === 0
-        ? 'Never recorded'
-        : new Date(Math.max(...observedTimestamps)).toLocaleString();
-  const distinctStages = new Set(recordedRuns.map((run) => run.stage)).size;
-  const succeeded = recordedRuns.filter((run) => run.status === 'success').length;
-  const errored = recordedRuns.filter((run) => run.status === 'error').length;
+    : observedAt && Number.isFinite(observedAt.getTime())
+      ? observedAt.toLocaleString()
+      : 'Never recorded';
 
   return (
     <div className="pipeline-monitor">
@@ -127,8 +127,8 @@ const PipelineMonitor: React.FC = () => {
             variant="secondary"
             disabled={!id}
             title={!id ? 'No case ID in the route' : undefined}
-            onClick={() => { void refetchCase(); void refetchHistory(); }}
-            loading={caseFetching}
+            onClick={() => { void refetch(); }}
+            loading={isFetching}
           >
             Refresh
           </Button>
@@ -151,7 +151,26 @@ const PipelineMonitor: React.FC = () => {
         <span data-testid="pipeline-last-observed">
           <strong>Last observed</strong> {lastObserved} (newest timestamp saved on an attempt)
         </span>
+        {data?.observedAt ? (
+          <>
+            {' · '}
+            <span data-testid="pipeline-observed-at">
+              <strong>Observation</strong> {new Date(data.observedAt).toLocaleString()} (server read)
+            </span>
+          </>
+        ) : null}
       </p>
+
+      {stale ? (
+        <p
+          className="pipeline-monitor-subtitle"
+          role="status"
+          data-testid="pipeline-stale"
+        >
+          Showing the last successful observation. Polling is paused or the latest refresh failed,
+          so this is not a fresh read.
+        </p>
+      ) : null}
 
       {!id ? (
         <Card>
@@ -162,21 +181,21 @@ const PipelineMonitor: React.FC = () => {
             </div>
           </CardBody>
         </Card>
-      ) : caseLoading ? (
+      ) : isLoading ? (
         <Card>
           <CardBody>
             <div className="pipeline-monitor-state" role="status">Loading recorded pipeline state…</div>
           </CardBody>
         </Card>
-      ) : caseError ? (
+      ) : error && data === undefined ? (
         <Card>
           <CardBody>
             <div className="pipeline-monitor-state pipeline-monitor-state--error" role="alert">
               <p>
                 Failed to load case pipeline state
-                {caseError instanceof Error && caseError.message ? `: ${caseError.message}` : '.'}
+                {error instanceof Error && error.message ? `: ${error.message}` : '.'}
               </p>
-              <Button variant="secondary" onClick={() => refetchCase()}>Retry</Button>
+              <Button variant="secondary" onClick={() => refetch()}>Retry</Button>
             </div>
           </CardBody>
         </Card>
@@ -198,47 +217,18 @@ const PipelineMonitor: React.FC = () => {
         </Card>
       ) : (
         <>
-          {historyLoading ? (
-            <Card>
-              <CardBody>
-                <div className="pipeline-monitor-state" role="status">
-                  Recorded case stage: <strong>{currentStage}</strong>. Loading saved stage attempts…
-                </div>
-              </CardBody>
-            </Card>
-          ) : historyError ? (
-            <Card>
-              <CardBody>
-                <div className="pipeline-monitor-state pipeline-monitor-state--error" role="alert">
-                  <p>
-                    Recorded case stage: <strong>{currentStage}</strong>. Saved stage attempts are
-                    unavailable
-                    {historyError instanceof Error && historyError.message
-                      ? ` (${historyError.message})`
-                      : ''}
-                    , so stage execution status is unknown.
-                  </p>
-                  <Button variant="secondary" onClick={() => refetchHistory()}>Retry run history</Button>
-                </div>
-              </CardBody>
-            </Card>
-          ) : (
-            <>
-              <p className="pipeline-monitor-subtitle">
-                Stage order below is <strong>configured</strong> workflow order. A stage&apos;s
-                completion state is only ever shown as <strong>recorded</strong> when a saved
-                stage attempt says so.
-              </p>
-              <PipelineFlow currentStage={currentStage} runHistory={recordedRuns} />
-            </>
-          )}
+          <PipelineFlow
+            currentStage={currentStage}
+            runHistory={recordedRuns}
+            stageSummaries={data?.stages ?? []}
+          />
 
           <div className="pipeline-monitor-metrics">
             <Card padding="sm">
               <CardBody>
                 <div className="pipeline-monitor-metric-label">Recorded Attempts</div>
                 <div className="pipeline-monitor-metric-value">
-                  {historyAvailable ? recordedRuns.length : unknownValue}
+                  {available ? totalAttempts : unknownValue}
                 </div>
               </CardBody>
             </Card>
@@ -246,7 +236,7 @@ const PipelineMonitor: React.FC = () => {
               <CardBody>
                 <div className="pipeline-monitor-metric-label">Distinct Stages Recorded</div>
                 <div className="pipeline-monitor-metric-value">
-                  {historyAvailable ? distinctStages : unknownValue}
+                  {available ? data?.stages.length : unknownValue}
                 </div>
               </CardBody>
             </Card>
@@ -254,7 +244,7 @@ const PipelineMonitor: React.FC = () => {
               <CardBody>
                 <div className="pipeline-monitor-metric-label">Succeeded</div>
                 <div className="pipeline-monitor-metric-value pipeline-monitor-metric-value--success">
-                  {historyAvailable ? succeeded : unknownValue}
+                  {available ? data?.counts.success : unknownValue}
                 </div>
               </CardBody>
             </Card>
@@ -262,7 +252,7 @@ const PipelineMonitor: React.FC = () => {
               <CardBody>
                 <div className="pipeline-monitor-metric-label">Errors</div>
                 <div className="pipeline-monitor-metric-value pipeline-monitor-metric-value--error">
-                  {historyAvailable ? errored : unknownValue}
+                  {available ? data?.counts.error : unknownValue}
                 </div>
               </CardBody>
             </Card>
@@ -270,7 +260,9 @@ const PipelineMonitor: React.FC = () => {
               <CardBody>
                 <div className="pipeline-monitor-metric-label">Avg Recorded Duration</div>
                 <div className="pipeline-monitor-metric-value pipeline-monitor-metric-value--text">
-                  {historyAvailable ? averageDuration(recordedRuns) : unknownValue}
+                  {available
+                    ? formatAverage(data?.duration.averageMs)
+                    : unknownValue}
                 </div>
               </CardBody>
             </Card>
@@ -297,13 +289,11 @@ const PipelineMonitor: React.FC = () => {
                 <CardTitle>Recorded Stage Attempts</CardTitle>
               </CardHeader>
               <CardBody>
-                {historyLoading ? (
-                  <div className="pipeline-monitor-state" role="status">Loading saved stage attempts…</div>
-                ) : historyError ? (
+                {error && data === undefined ? (
                   <div className="pipeline-monitor-state pipeline-monitor-state--error">
                     Saved stage attempts are unavailable, so no attempt list is shown.
                   </div>
-                ) : recordedRuns.length === 0 ? (
+                ) : totalAttempts === 0 ? (
                   <div
                     className="pipeline-monitor-state"
                     role="status"
@@ -313,24 +303,85 @@ const PipelineMonitor: React.FC = () => {
                     shown above; this panel is an empty attempt list, not a missing record.
                   </div>
                 ) : (
-                  <ul className="pipeline-monitor-runs">
-                    {recordedRuns.map((run) => (
-                      <li key={run.id} className="pipeline-monitor-run">
-                        <span className="pipeline-monitor-run-dot" style={{ backgroundColor: statusColor(run.status) }} />
-                        <span className="pipeline-monitor-run-main">
-                          <span className="pipeline-monitor-run-stage">{run.stage}</span>
-                          <span className="pipeline-monitor-run-model">{run.model || 'Model not recorded'}</span>
+                  <>
+                    <ul className="pipeline-monitor-runs">
+                      {recordedRuns.map((run) => {
+                        const status = describeRunStatus(run.status);
+                        const duration = describeRecordedDuration(run.durationMs);
+
+                        return (
+                          <li key={run.id} className="pipeline-monitor-run" data-attempt-id={run.id}>
+                            <span
+                              className="pipeline-monitor-run-dot"
+                              style={{ backgroundColor: statusColor(run.status) }}
+                              aria-hidden="true"
+                            />
+                            <span className="pipeline-monitor-run-main">
+                              <span className="pipeline-monitor-run-stage">{run.stage}</span>
+                              <span className="pipeline-monitor-run-model">
+                                {run.model || 'Model not recorded'}
+                              </span>
+                              {run.message ? (
+                                <span className="pipeline-monitor-run-message" data-attempt-message>
+                                  <span className="pipeline-monitor-run-message-label">Detail</span>
+                                  {run.message}
+                                </span>
+                              ) : null}
+                              <RecordedTimeLabel
+                                className="pipeline-monitor-run-time"
+                                value={run.timestamp}
+                              />
+                            </span>
+                            <span className="pipeline-monitor-run-side">
+                              <span
+                                className="pipeline-monitor-run-duration"
+                                data-attempt-duration-kind={duration.kind}
+                              >
+                                {duration.text}
+                              </span>
+                              <span
+                                className={`pipeline-monitor-run-status pipeline-monitor-run-status--${status.kind}`}
+                                data-attempt-status={status.kind}
+                              >
+                                {status.label}
+                              </span>
+                              {run.fallbackCount > 0 ? (
+                                <span className="pipeline-monitor-run-fallback">
+                                  {run.fallbackCount} fallback
+                                </span>
+                              ) : null}
+                            </span>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                    {totalAttempts !== null && totalAttempts > 0 ? (
+                      <div
+                        className="pipeline-monitor-pager"
+                        data-testid="pipeline-attempt-pager"
+                      >
+                        <span data-testid="pipeline-attempt-range">
+                          {shownFrom + 1}–{shownFrom + recordedRuns.length} of {totalAttempts}
                         </span>
-                        <span className="pipeline-monitor-run-side">
-                          <span className="pipeline-monitor-run-duration">{formatDuration(run.durationMs)}</span>
-                          <span className="pipeline-monitor-run-status">
-                            {run.status}
-                            {run.fallbackCount > 0 ? ` · ${run.fallbackCount} fallback` : ''}
-                          </span>
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={shownFrom <= 0}
+                          onClick={() => goToPage(safePage - 1)}
+                        >
+                          Newer
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={!data?.page.hasMore}
+                          onClick={() => goToPage(safePage + 1)}
+                        >
+                          Older
+                        </Button>
+                      </div>
+                    ) : null}
+                  </>
                 )}
               </CardBody>
             </Card>

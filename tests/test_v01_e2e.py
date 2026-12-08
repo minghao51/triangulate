@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import uuid
 from pathlib import Path
@@ -63,6 +64,19 @@ class RecordingASGI:
             path = scope.get("path", "")
             method = scope.get("method", "")
             self.requests.append((method, path, status))
+
+
+def _evidence_root(tmp_path: Path) -> Path:
+    """Disposable evidence root; defaults under tmp_path, never a fixed /tmp path.
+
+    ``TRIANGULATE_V01_EVIDENCE_ROOT`` is an explicit opt-in for a caller that
+    wants to collect the evidence elsewhere. The default is per-test, so two
+    concurrent runs can never append to the same files.
+    """
+    configured = os.environ.get("TRIANGULATE_V01_EVIDENCE_ROOT")
+    root = Path(configured) if configured else tmp_path / "v01-evidence"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
 
 
 def _uuid_sequence(monkeypatch):
@@ -202,8 +216,7 @@ async def test_v01_backend_fixture_journey(monkeypatch, tmp_path):
     change_run = ordered_runs[-1]
     change_snapshot = ordered_snapshots[-1]
     assert change_run.id != run.id
-    ids_path = Path("/tmp/v01-evidence/journey-identifiers.json")
-    ids_path.parent.mkdir(parents=True, exist_ok=True)
+    ids_path = _evidence_root(tmp_path) / "journey-identifiers.json"
     ids_path.write_text(
         json.dumps(
             {
@@ -386,8 +399,7 @@ async def test_v01_backend_fixture_journey(monkeypatch, tmp_path):
     migrations_after = _migration_dump(db_path)
     assert index_after == index_before
     assert migrations_after == migrations_before
-    proof_dir = Path("/tmp/v01-evidence")
-    proof_dir.mkdir(parents=True, exist_ok=True)
+    proof_dir = _evidence_root(tmp_path)
     with (proof_dir / "index-migration-proof.txt").open("a", encoding="utf-8") as proof:
         proof.write(
             f"index before sha256={hashlib.sha256(index_before).hexdigest()} "
@@ -399,8 +411,7 @@ async def test_v01_backend_fixture_journey(monkeypatch, tmp_path):
         )
     assert recording.requests
     assert all(method == "GET" for method, _path, _status in recording.requests)
-    log_dir = Path("/tmp/v01-evidence")
-    log_dir.mkdir(parents=True, exist_ok=True)
+    log_dir = _evidence_root(tmp_path)
     with (log_dir / "method-log.tsv").open("a", encoding="utf-8") as log:
         for method, path, status in recording.requests:
             log.write(f"{method}\t{path}\t{status}\n")

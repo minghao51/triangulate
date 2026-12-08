@@ -41,6 +41,36 @@ const storedReport = (overrides: Partial<ReportData> = {}): ReportData => ({
   markdownPath: '/data/case-1/topic_report.md',
   markdownContent: '# Case one report\n\n## Findings\n\nA paragraph of stored text.\n',
   manifestPath: '/data/case-1/manifest.json',
+  generatingRunId: 'grouped-run-1',
+  publishedAt: '2026-03-19T10:05:00Z',
+  analysis: {
+    version: 'analysis-observation-v1',
+    policyVersion: 'require-usable-analysis-v1',
+    observed: true,
+    coverage: 'complete',
+    counts: {
+      requested: 1,
+      attempted: 1,
+      valid: 1,
+      validatedEmpty: 0,
+      fallback: 0,
+      unavailable: 0,
+      unknown: 0,
+      skipped: 0,
+      unattempted: 0,
+      eventsWithClaims: 1,
+      usable: 1,
+      freshClaimCount: 1,
+    },
+    reasonCodes: ['structured_output'],
+    articles: [],
+    preservedClaimCount: 0,
+    fresh: true,
+    reusedFromRunId: null,
+    exactContent: true,
+    notice: null,
+    withheld: null,
+  },
   ...overrides,
 });
 
@@ -50,6 +80,9 @@ const pendingToTheApiOnly = (): ReportData => ({
   markdownPath: null,
   markdownContent: null,
   manifestPath: null,
+  generatingRunId: null,
+  publishedAt: null,
+  analysis: null,
 });
 
 const makeRun = (overrides: Partial<RunHistoryItem> = {}): RunHistoryItem => ({
@@ -100,6 +133,7 @@ const descriptorsForRun = (runId: string): ArtifactDescriptor[] => [
     downloadUrl: `/api/cases/case-1/investigation-runs/${runId}/artifacts/artifact-manifest`,
     recordedChecksum: 'sha-manifest-recorded',
     checksumKind: 'payload_json',
+    publishedAt: '2026-03-19T10:05:00Z',
   },
   {
     artifactId: 'artifact-json',
@@ -108,6 +142,7 @@ const descriptorsForRun = (runId: string): ArtifactDescriptor[] => [
     downloadUrl: `/api/cases/case-1/investigation-runs/${runId}/artifacts/artifact-json`,
     recordedChecksum: 'sha-json-recorded',
     checksumKind: 'payload_json',
+    publishedAt: '2026-03-19T10:05:00Z',
   },
   {
     artifactId: 'artifact-md',
@@ -116,6 +151,7 @@ const descriptorsForRun = (runId: string): ArtifactDescriptor[] => [
     downloadUrl: `/api/cases/case-1/investigation-runs/${runId}/artifacts/artifact-md`,
     recordedChecksum: 'sha-markdown-recorded',
     checksumKind: 'unknown',
+    publishedAt: '2026-03-19T10:05:00Z',
   },
 ];
 
@@ -170,7 +206,9 @@ beforeEach(() => {
   apiMocks.downloadManifestReport.mockResolvedValue(undefined);
   apiMocks.downloadInvestigationRunArtifact.mockResolvedValue(undefined);
   apiMocks.getInvestigationRuns.mockResolvedValue(groupedList([]));
-  apiMocks.getInvestigationRunArtifacts.mockResolvedValue([]);
+  apiMocks.getInvestigationRunArtifacts.mockResolvedValue(
+    descriptorsForRun('grouped-run-1')
+  );
 });
 
 describe('ReportTab truthful state model', () => {
@@ -221,8 +259,10 @@ describe('ReportTab truthful state model', () => {
 describe('ReportTab read and download recovery', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    apiMocks.downloadMarkdownReport.mockResolvedValue(undefined);
-    apiMocks.downloadManifestReport.mockResolvedValue(undefined);
+    apiMocks.downloadInvestigationRunArtifact.mockResolvedValue(undefined);
+    apiMocks.getInvestigationRunArtifacts.mockResolvedValue(
+      descriptorsForRun('grouped-run-1')
+    );
   });
 
   it('shows Unavailable (not Pending) when a generated record carries no readable text', async () => {
@@ -279,12 +319,17 @@ describe('ReportTab read and download recovery', () => {
   it('shows a distinct download-error state with its own retry download', async () => {
     apiMocks.getReportForCase.mockResolvedValue(storedReport());
     apiMocks.getRunHistoryForCase.mockResolvedValue([makeRun()]);
-    apiMocks.downloadMarkdownReport
+    apiMocks.downloadInvestigationRunArtifact
       .mockRejectedValueOnce(new Error('markdown download failed'))
       .mockResolvedValueOnce(undefined);
 
     renderTab();
     await screen.findByTestId('report-content');
+    await waitFor(() =>
+      expect(
+        (screen.getByTestId('report-download-markdown') as HTMLButtonElement).disabled
+      ).toBe(false)
+    );
 
     fireEvent.click(screen.getByTestId('report-download-markdown'));
 
@@ -294,52 +339,98 @@ describe('ReportTab read and download recovery', () => {
     // A failed download is not a failed read: the report stays readable.
     expect(screen.queryByTestId('report-state-unavailable')).toBeNull();
     expect(screen.getByTestId('report-content')).toBeDefined();
-    expect(apiMocks.downloadManifestReport).not.toHaveBeenCalled();
+    expect(apiMocks.downloadInvestigationRunArtifact).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByTestId('report-retry-download'));
 
-    await waitFor(() => expect(apiMocks.downloadMarkdownReport).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(apiMocks.downloadInvestigationRunArtifact).toHaveBeenCalledTimes(2)
+    );
     await waitFor(() => expect(screen.queryByTestId('report-download-error')).toBeNull());
   });
 
-  it('uses exactly the two existing download functions with the case id', async () => {
+  it('downloads the current report through the proven run-only artifacts', async () => {
     apiMocks.getReportForCase.mockResolvedValue(storedReport());
     apiMocks.getRunHistoryForCase.mockResolvedValue([makeRun()]);
 
     renderTab();
     await screen.findByTestId('report-content');
+    await waitFor(() =>
+      expect(
+        (screen.getByTestId('report-download-markdown') as HTMLButtonElement).disabled
+      ).toBe(false)
+    );
 
     fireEvent.click(screen.getByTestId('report-download-markdown'));
-    await waitFor(() => expect(apiMocks.downloadMarkdownReport).toHaveBeenCalledTimes(1));
     await waitFor(() =>
-      expect((screen.getByTestId('report-download-manifest') as HTMLButtonElement).disabled).toBe(
-        false
-      )
+      expect(apiMocks.downloadInvestigationRunArtifact).toHaveBeenCalledTimes(1)
+    );
+    expect(apiMocks.downloadInvestigationRunArtifact).toHaveBeenCalledWith(
+      'case-1',
+      'grouped-run-1',
+      expect.objectContaining({ type: 'report_markdown' })
     );
 
     fireEvent.click(screen.getByTestId('report-download-manifest'));
-    await waitFor(() => expect(apiMocks.downloadManifestReport).toHaveBeenCalledTimes(1));
-
-    expect(apiMocks.downloadMarkdownReport).toHaveBeenCalledWith('case-1');
-    expect(apiMocks.downloadManifestReport).toHaveBeenCalledWith('case-1');
-    expect(apiMocks.downloadMarkdownReport).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(apiMocks.downloadInvestigationRunArtifact).toHaveBeenCalledTimes(2)
+    );
+    expect(apiMocks.downloadInvestigationRunArtifact).toHaveBeenLastCalledWith(
+      'case-1',
+      'grouped-run-1',
+      expect.objectContaining({ type: 'execution_manifest' })
+    );
+    // The old path-only download helpers are never called by this view.
+    expect(apiMocks.downloadMarkdownReport).not.toHaveBeenCalled();
+    expect(apiMocks.downloadManifestReport).not.toHaveBeenCalled();
   });
 
-  it('disables each download when its stored path is absent', async () => {
-    apiMocks.getReportForCase.mockResolvedValue(
-      storedReport({ markdownPath: null, manifestPath: '/data/case-1/manifest.json' })
-    );
+  it('disables a current download when the proven run has no such artifact', async () => {
+    apiMocks.getReportForCase.mockResolvedValue(storedReport());
     apiMocks.getRunHistoryForCase.mockResolvedValue([makeRun()]);
+    apiMocks.getInvestigationRunArtifacts.mockResolvedValue(
+      descriptorsForRun('grouped-run-1').filter(
+        (item) => item.type === 'execution_manifest'
+      )
+    );
 
     renderTab();
     await screen.findByTestId('report-content');
 
-    expect((screen.getByTestId('report-download-markdown') as HTMLButtonElement).disabled).toBe(
-      true
+    await waitFor(() =>
+      expect(
+        (screen.getByTestId('report-download-markdown') as HTMLButtonElement).disabled
+      ).toBe(true)
     );
-    expect((screen.getByTestId('report-download-manifest') as HTMLButtonElement).disabled).toBe(
-      false
+    expect(
+      (screen.getByTestId('report-download-manifest') as HTMLButtonElement).disabled
+    ).toBe(false);
+  });
+
+  it('reports a legacy path-only current report as unavailable with the operator remedy', async () => {
+    apiMocks.getReportForCase.mockResolvedValue(
+      storedReport({
+        markdownContent: null,
+        generatingRunId: null,
+        publishedAt: null,
+        analysis: null,
+      })
     );
+    apiMocks.getRunHistoryForCase.mockResolvedValue([makeRun()]);
+
+    renderTab();
+
+    const legacy = await screen.findByTestId('report-current-unavailable');
+    expect(legacy.textContent).toContain('does not prove which grouped run published it');
+    expect(legacy.textContent).toContain('--replay --from report');
+    expect(
+      (screen.getByTestId('report-download-markdown') as HTMLButtonElement).disabled
+    ).toBe(true);
+    expect(
+      (screen.getByTestId('report-download-manifest') as HTMLButtonElement).disabled
+    ).toBe(true);
+    // No artifact read is attempted for a record with no proven generating run.
+    expect(apiMocks.getInvestigationRunArtifacts).not.toHaveBeenCalled();
   });
 });
 
@@ -499,8 +590,14 @@ describe('ReportTab current report default (X02/F20)', () => {
     renderRoute('/cases/case-1/report');
 
     await screen.findByTestId('report-content');
-    // No pin is implied: no artifact read happens on the current view.
-    expect(apiMocks.getInvestigationRunArtifacts).not.toHaveBeenCalled();
+    // The current view reads only its proven generating run's descriptors; no
+    // pin is implied and no other run is read.
+    await waitFor(() =>
+      expect(apiMocks.getInvestigationRunArtifacts).toHaveBeenCalledWith(
+        'case-1',
+        'grouped-run-1'
+      )
+    );
     expect(screen.queryByTestId('report-pinned-run')).toBeNull();
     expect(screen.getByTestId('location').textContent).toBe('/cases/case-1/report');
     expect(screen.getByTestId('report-pin-picker').textContent).toContain(
@@ -583,7 +680,7 @@ describe('ReportTab pinned run (X02/F20)', () => {
     const reloaded = renderRoute('/cases/case-1/report?reportRun=grouped-run-1');
     await screen.findByTestId('report-artifact-list');
     expect(screen.getByTestId('report-pinned-run-id').textContent).toBe('grouped-run-1');
-    expect(apiMocks.getInvestigationRunArtifacts).toHaveBeenCalledTimes(2);
+    expect(apiMocks.getInvestigationRunArtifacts).toHaveBeenCalledTimes(3);
     expect(apiMocks.getInvestigationRunArtifacts).toHaveBeenLastCalledWith(
       'case-1',
       'grouped-run-1'
@@ -597,6 +694,9 @@ describe('ReportTab pinned run (X02/F20)', () => {
     expect(screen.getByTestId('location').textContent).toBe('/cases/case-1/report');
     expect(screen.queryByTestId('report-pinned-run')).toBeNull();
     expect(apiMocks.getReportForCase).toHaveBeenCalledTimes(2);
+    await waitFor(() =>
+      expect(apiMocks.getInvestigationRunArtifacts).toHaveBeenCalledTimes(4)
+    );
     reloaded.unmount();
   });
 
@@ -745,6 +845,7 @@ describe('ReportTab artifact provenance honesty (X02/F20)', () => {
         downloadUrl: '/api/cases/case-1/investigation-runs/run-2/artifacts/artifact-pdf',
         recordedChecksum: null,
         checksumKind: 'unknown' as const,
+        publishedAt: '2026-03-19T10:05:00Z',
       },
     ]);
 
@@ -762,5 +863,149 @@ describe('ReportTab artifact provenance honesty (X02/F20)', () => {
     expect(
       (apiMocks.downloadInvestigationRunArtifact.mock.calls[0][2] as ArtifactDescriptor).type
     ).toBe('report_markdown');
+  });
+
+  // -------------------------------------------------------------------------
+  // A06 — publication provenance of the current report
+  // -------------------------------------------------------------------------
+
+  it('shows the generating run, the publication time and a separate read time', async () => {
+    apiMocks.getReportForCase.mockResolvedValue(storedReport());
+    apiMocks.getRunHistoryForCase.mockResolvedValue([]);
+    apiMocks.getInvestigationRuns.mockResolvedValue(
+      groupedList([makeGroupedRun({ id: 'grouped-run-1', status: 'succeeded' })])
+    );
+
+    renderTab();
+    await screen.findByTestId('report-content');
+
+    const probe = screen.getByTestId('report-provenance');
+    expect(within(probe).getByTestId('report-generating-run').textContent).toContain(
+      'grouped-run-1'
+    );
+    // The publication time is the record's, rendered from publishedAt.
+    expect(within(probe).getByTestId('report-published-at').textContent).not.toBe(
+      'not recorded'
+    );
+    // The read time is explicitly the client's, never the publication time.
+    expect(within(probe).getByTestId('report-read-at').textContent).toContain(
+      'not the publication time'
+    );
+    expect(within(probe).queryByTestId('report-analysis-unknown')).toBeNull();
+  });
+
+  it('keeps a legacy report identity unknown instead of borrowing a run', async () => {
+    apiMocks.getReportForCase.mockResolvedValue(
+      storedReport({ generatingRunId: null, publishedAt: null, analysis: null })
+    );
+    apiMocks.getRunHistoryForCase.mockResolvedValue([]);
+    apiMocks.getInvestigationRuns.mockResolvedValue(
+      groupedList([makeGroupedRun({ id: 'grouped-run-9', status: 'failed' })])
+    );
+
+    renderTab();
+    await screen.findByTestId('report-content');
+
+    expect(screen.getByTestId('report-generating-run').textContent).toContain(
+      'unknown (legacy record)'
+    );
+    expect(screen.getByTestId('report-published-at').textContent).toContain('not recorded');
+    expect(screen.getByTestId('report-analysis-unknown')).toBeTruthy();
+    // With no proven publication time, no run can be claimed to be newer.
+    expect(screen.queryByTestId('report-newer-run-notice')).toBeNull();
+  });
+
+  it('discloses degraded analysis coverage and carried-forward claims', async () => {
+    const degraded = storedReport();
+    apiMocks.getReportForCase.mockResolvedValue({
+      ...degraded,
+      analysis: {
+        ...(degraded.analysis as NonNullable<typeof degraded.analysis>),
+        coverage: 'partial',
+        counts: {
+          ...(degraded.analysis as NonNullable<typeof degraded.analysis>).counts,
+          valid: 1,
+          fallback: 1,
+          usable: 1,
+        },
+        preservedClaimCount: 2,
+        notice:
+          'Degraded analysis: 1 of 2 requested article(s) produced a usable extraction and 1 did not.',
+      },
+    });
+    apiMocks.getRunHistoryForCase.mockResolvedValue([]);
+    apiMocks.getInvestigationRuns.mockResolvedValue(groupedList([]));
+
+    renderTab();
+    await screen.findByTestId('report-content');
+
+    expect(screen.getByTestId('report-analysis').textContent).toContain('Degraded');
+    expect(screen.getByTestId('report-analysis-notice').textContent).toContain(
+      'Degraded analysis'
+    );
+    expect(screen.getByTestId('report-analysis-preserved').textContent).toContain(
+      '2 stored claim(s)'
+    );
+  });
+
+  it('notes a newer attempt that did not publish the stored report', async () => {
+    apiMocks.getReportForCase.mockResolvedValue(storedReport());
+    apiMocks.getRunHistoryForCase.mockResolvedValue([]);
+    apiMocks.getInvestigationRuns.mockResolvedValue(
+      groupedList([
+        makeGroupedRun({
+          id: 'run-failed-2',
+          sequence: 2,
+          status: 'failed',
+          startedAt: '2026-03-20T09:00:00Z',
+          completedAt: '2026-03-20T09:01:00Z',
+          resultSnapshotId: null,
+          snapshotId: null,
+        }),
+        makeGroupedRun({ id: 'grouped-run-1', sequence: 1, status: 'succeeded' }),
+      ])
+    );
+
+    renderTab();
+    await screen.findByTestId('report-content');
+
+    const notice = screen.getByTestId('report-newer-run-notice');
+    expect(notice.textContent).toContain('Newer attempt did not publish');
+    expect(notice.textContent).toContain('run-failed-2');
+    expect(notice.textContent).toContain('grouped-run-1');
+  });
+
+  it('does not claim a newer failure when the publication time is newer', async () => {
+    apiMocks.getReportForCase.mockResolvedValue(storedReport());
+    apiMocks.getRunHistoryForCase.mockResolvedValue([]);
+    apiMocks.getInvestigationRuns.mockResolvedValue(
+      groupedList([
+        makeGroupedRun({
+          id: 'run-older-failed',
+          sequence: 1,
+          status: 'failed',
+          startedAt: '2026-03-18T09:00:00Z',
+        }),
+      ])
+    );
+
+    renderTab();
+    await screen.findByTestId('report-content');
+
+    expect(screen.queryByTestId('report-newer-run-notice')).toBeNull();
+  });
+
+  it('shows the pinned run publication time from its own artifact record', async () => {
+    apiMocks.getInvestigationRunArtifacts.mockResolvedValue(descriptorsForRun('run-2'));
+
+    renderRoute('/cases/case-1/report?reportRun=run-2');
+    // Wait for the recorded descriptors: the publication time is their fact.
+    await screen.findByTestId('report-artifact-list');
+    const identity = screen.getByTestId('report-pinned-published-at');
+
+    expect(identity.textContent).toContain('Published');
+    expect(identity.textContent).not.toBe('Published time not recorded');
+    // The pinned view never reads the current report at all.
+    expect(apiMocks.getReportForCase).not.toHaveBeenCalled();
   });
 });

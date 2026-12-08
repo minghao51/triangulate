@@ -43,9 +43,15 @@ class JSONExporter:
         # Ensure output directory exists
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Write to file
-        with open(output_path, "w", encoding="utf-8") as f:
-            json.dump(output_data, f, indent=2, default=str, ensure_ascii=False)
+        # Write to file. The destination is chosen by the caller (the case
+        # service validates containment before calling); a filesystem or
+        # serialization failure is reported as a bounded OSError so the caller
+        # can fail the publication instead of leaving a partial report.
+        try:
+            with open(output_path, "w", encoding="utf-8") as f:
+                json.dump(output_data, f, indent=2, default=str, ensure_ascii=False)
+        except (OSError, TypeError, ValueError) as exc:
+            raise OSError(f"Failed to write JSON report: {exc}") from exc
 
     def _format_metadata(self, metadata: dict[str, Any]) -> dict[str, Any]:
         """Format metadata for JSON export.
@@ -67,6 +73,10 @@ class JSONExporter:
             "bootstrap": metadata.get("bootstrap", {}),
             "exception_queue": metadata.get("exception_queue", []),
             "stage_runs": metadata.get("stage_runs", []),
+            # A06: the versioned analysis observation this run recorded. It is a
+            # separate axis from retrieval coverage and stage outcomes, and it is
+            # absent (not inferred) for legacy bundles.
+            "analysis": metadata.get("analysis"),
         }
 
     def _format_articles(self, articles: list[dict]) -> list[dict]:

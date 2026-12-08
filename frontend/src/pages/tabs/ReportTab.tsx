@@ -11,17 +11,21 @@ import {
   FileWarning,
 } from 'lucide-react';
 
-import type { ArtifactDescriptor, ReportData, RunHistoryItem } from '../../types/backend-models';
+import type {
+  ArtifactDescriptor,
+  InvestigationRun,
+  ReportData,
+  RunHistoryItem,
+} from '../../types/backend-models';
 import {
   downloadInvestigationRunArtifact,
-  downloadManifestReport,
-  downloadMarkdownReport,
   getInvestigationRunArtifacts,
   getInvestigationRuns,
   getReportForCase,
   getRunHistoryForCase,
 } from '../../services/api';
 import { isNotFound } from '../../services/api-error';
+import { investigationRunsKey } from '../../services/query-keys';
 import { buildReportUrl, parseReportSelection, REPORT_PARAMS } from '../../services/deep-links';
 import Badge from '../../components/design-system/Badge';
 import Button from '../../components/design-system/Button';
@@ -378,6 +382,52 @@ function shortRunId(value: string): string {
   return value.length > 14 ? `${value.slice(0, 10)}…` : value;
 }
 
+// ---------------------------------------------------------------------------
+// A06 publication provenance
+//
+// The stored report is identified by the grouped run that published it and by
+// the recorded publication time. Those are record facts. They are never
+// replaced by the client's fetch time, and a legacy record keeps an explicitly
+// unknown identity instead of borrowing a nearby run.
+// ---------------------------------------------------------------------------
+
+const ANALYSIS_COVERAGE_COPY: Record<string, string> = {
+  complete: 'Complete',
+  partial: 'Degraded',
+  none: 'No usable result',
+  unknown: 'Unknown',
+};
+
+const ANALYSIS_COVERAGE_VARIANT: Record<
+  string,
+  'success' | 'warning' | 'danger' | 'neutral'
+> = {
+  complete: 'success',
+  partial: 'warning',
+  none: 'danger',
+  unknown: 'neutral',
+};
+
+function formatRecordedTime(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toLocaleString();
+}
+
+function analysisCountsText(counts: Record<string, number | null> | undefined): string {
+  const entries: Array<[string, string]> = [
+    ['valid', 'valid'],
+    ['validatedEmpty', 'validated empty'],
+    ['fallback', 'fallback'],
+    ['unavailable', 'unavailable'],
+    ['unknown', 'unknown'],
+    ['unattempted', 'not attempted'],
+  ];
+  return entries
+    .map(([key, label]) => `${counts?.[key] ?? 0} ${label}`)
+    .join(', ');
+}
+
 /**
  * One failed artifact download on a pinned run.
  *
@@ -408,6 +458,125 @@ interface ArtifactFailure {
  * explicit link, and a pinned view never reads or substitutes the current
  * report.
  */
+interface ReportProvenanceProps {
+  generatingRunId: string | null;
+  publishedAt: string | null;
+  readAt: string | null;
+  analysis: ReportData['analysis'];
+  newerRun: InvestigationRun | null;
+}
+
+/**
+ * Provenance of the stored current report (A06).
+ *
+ * It states what the record proves: the grouped run that published the report,
+ * the recorded publication time, the analysis coverage of that run, and any
+ * known newer attempt that did not publish. An unknown legacy identity is shown
+ * as unknown; nothing here is inferred from a nearby run or from the client's
+ * own fetch time.
+ */
+const ReportProvenance: React.FC<ReportProvenanceProps> = ({
+  generatingRunId,
+  publishedAt,
+  readAt,
+  analysis,
+  newerRun,
+}) => {
+  const coverage = analysis?.coverage ?? 'unknown';
+  return (
+    <section
+      className="report-provenance"
+      aria-labelledby="report-provenance-heading"
+      data-testid="report-provenance"
+    >
+      <h4 id="report-provenance-heading" className="report-provenance__title">
+        Publication provenance
+      </h4>
+      <dl className="report-provenance__facts">
+        <div className="report-provenance__fact">
+          <dt>Generating grouped run</dt>
+          <dd data-testid="report-generating-run">
+            {generatingRunId ? (
+              <code title={generatingRunId}>{shortRunId(generatingRunId)}</code>
+            ) : (
+              'unknown (legacy record)'
+            )}
+          </dd>
+        </div>
+        <div className="report-provenance__fact">
+          <dt>Published</dt>
+          <dd data-testid="report-published-at">
+            {formatRecordedTime(publishedAt) ?? 'not recorded'}
+          </dd>
+        </div>
+        <div className="report-provenance__fact">
+          <dt>Read at</dt>
+          <dd data-testid="report-read-at">
+            {readAt ?? 'not yet read'} — client read time, not the publication time
+          </dd>
+        </div>
+      </dl>
+
+      {analysis ? (
+        <div className="report-provenance__analysis" data-testid="report-analysis">
+          <div className="report-provenance__analysis-header">
+            <span className="report-provenance__analysis-label">Analysis coverage</span>
+            <Badge variant={ANALYSIS_COVERAGE_VARIANT[coverage] ?? 'neutral'}>
+              {ANALYSIS_COVERAGE_COPY[coverage] ?? coverage}
+            </Badge>
+          </div>
+          <p className="report-provenance__counts" data-testid="report-analysis-counts">
+            {analysisCountsText(analysis.counts)}
+          </p>
+          {analysis.notice ? (
+            <p className="report-provenance__notice" data-testid="report-analysis-notice">
+              {analysis.notice}
+            </p>
+          ) : null}
+          {analysis.fresh === false ? (
+            <p className="report-provenance__note" data-testid="report-analysis-reuse">
+              {analysis.reusedFromRunId
+                ? `Reused analysis from grouped run ${shortRunId(analysis.reusedFromRunId)}; this report is not a fresh extraction.`
+                : 'This report reused analysis whose origin could not be proven, so freshness is unknown.'}
+            </p>
+          ) : null}
+          {analysis.preservedClaimCount ? (
+            <p className="report-provenance__note" data-testid="report-analysis-preserved">
+              {analysis.preservedClaimCount} stored claim(s) were carried forward and are not fresh
+              analysis of this run.
+            </p>
+          ) : null}
+        </div>
+      ) : (
+        <p className="report-provenance__note" data-testid="report-analysis-unknown">
+          Analysis coverage: unknown. This record carries no analysis observation, and none is
+          inferred.
+        </p>
+      )}
+
+      {newerRun ? (
+        <div
+          className="report-provenance__newer"
+          role="status"
+          data-testid="report-newer-run-notice"
+        >
+          <strong>Newer attempt did not publish.</strong> Grouped run{' '}
+          <code title={newerRun.id}>{shortRunId(newerRun.id)}</code>{' '}
+          {runStatusLabel(newerRun.status).toLowerCase()} at{' '}
+          {formatRecordedTime(newerRun.completedAt) ?? 'an unrecorded time'}. The report below is
+          still the one published by{' '}
+          {generatingRunId ? (
+            <code title={generatingRunId}>{shortRunId(generatingRunId)}</code>
+          ) : (
+            'an unknown run'
+          )}
+          .
+        </div>
+      ) : null}
+    </section>
+  );
+};
+
 const ReportTab: React.FC<ReportTabProps> = ({ caseId, refreshToken = 0 }) => {
   // Browser-held pin: reload, Back/Forward and a shared link all keep exactly
   // the same run pinned. An absent key means the current report; a present but
@@ -448,7 +617,7 @@ const ReportTab: React.FC<ReportTabProps> = ({ caseId, refreshToken = 0 }) => {
     error: groupedRunsError,
     refetch: refetchGroupedRuns,
   } = useQuery({
-    queryKey: ['investigation-runs', caseId],
+    queryKey: investigationRunsKey(caseId, { limit: RUN_SELECTOR_LIMIT, offset: 0 }),
     queryFn: () => getInvestigationRuns(caseId, { limit: RUN_SELECTOR_LIMIT }),
     enabled: Boolean(caseId) && !pinMode,
     retry: false,
@@ -464,6 +633,25 @@ const ReportTab: React.FC<ReportTabProps> = ({ caseId, refreshToken = 0 }) => {
     queryKey: ['investigation-run-artifacts', caseId, pinnedRunId],
     queryFn: () => getInvestigationRunArtifacts(caseId, pinnedRunId as string),
     enabled: Boolean(caseId) && pinMode && pinnedRunId !== null,
+    retry: false,
+  });
+
+  // The current report's downloads use the same frozen reader as a pin: the
+  // proven generating run's own descriptors, never a stored path. A legacy
+  // record without a proven run enables nothing here.
+  const {
+    data: currentArtifacts,
+    error: currentArtifactsError,
+    refetch: refetchCurrentArtifacts,
+  } = useQuery({
+    queryKey: ['investigation-run-artifacts', caseId, report?.generatingRunId ?? null],
+    queryFn: () =>
+      getInvestigationRunArtifacts(caseId, report?.generatingRunId as string),
+    enabled:
+      Boolean(caseId) &&
+      !pinMode &&
+      typeof report?.generatingRunId === 'string' &&
+      report.generatingRunId.length > 0,
     retry: false,
   });
 
@@ -525,6 +713,41 @@ const ReportTab: React.FC<ReportTabProps> = ({ caseId, refreshToken = 0 }) => {
 
   const lastFetched = dataUpdatedAt ? new Date(dataUpdatedAt).toLocaleTimeString() : null;
 
+  const generatingRunId = report?.generatingRunId ?? null;
+  const publishedAt = report?.publishedAt ?? null;
+  const reportAnalysis = report?.analysis ?? null;
+  const currentMarkdownArtifact =
+    currentArtifacts?.find((item) => item.type === 'report_markdown') ?? null;
+  const currentManifestArtifact =
+    currentArtifacts?.find((item) => item.type === 'execution_manifest') ?? null;
+  const legacyCurrentReport = Boolean(
+    report?.status === 'generated' && generatingRunId === null
+  );
+  const currentArtifactsUnavailable = Boolean(
+    generatingRunId && currentArtifactsError
+  );
+
+  // A newer grouped run that did not publish is a recorded fact about the
+  // *case*, not about this stored report: it is reported next to the report so
+  // an operator does not read an older publication as the latest attempt. A
+  // legacy record with no proven publication time cannot be compared, so it
+  // produces no notice (unknown is not "newer").
+  const newerUnpublishedRuns = useMemo(() => {
+    if (!publishedAt) return [];
+    const publishedMs = new Date(publishedAt).getTime();
+    if (Number.isNaN(publishedMs)) return [];
+    return (groupedRuns?.items ?? [])
+      .filter((run) => run.id !== generatingRunId)
+      .filter((run) => run.status === 'failed' || run.status === 'paused')
+      .filter((run) => {
+        const started = run.startedAt ? new Date(run.startedAt).getTime() : NaN;
+        return !Number.isNaN(started) && started > publishedMs;
+      })
+      .sort((left, right) =>
+        String(right.startedAt ?? '').localeCompare(String(left.startedAt ?? ''))
+      );
+  }, [groupedRuns, publishedAt, generatingRunId]);
+
   /**
    * A re-read only. In the pinned view this re-reads the recorded descriptors;
    * it never re-runs a download and never asks for a report to be produced.
@@ -539,18 +762,24 @@ const ReportTab: React.FC<ReportTabProps> = ({ caseId, refreshToken = 0 }) => {
     void refetchReport();
     void refetchHistory();
     void refetchGroupedRuns();
+    void refetchCurrentArtifacts();
   };
 
+  /**
+   * One current-report download through the proven run's own artifact.
+   *
+   * The descriptor comes from the same frozen reader a pinned run uses; a
+   * legacy path-only record has no descriptor and enables nothing. A 404 is a
+   * missing artifact, never a reason to try another file or run.
+   */
   const handleDownload = async (kind: DownloadKind) => {
-    if (!caseId) return;
+    const descriptor =
+      kind === 'markdown' ? currentMarkdownArtifact : currentManifestArtifact;
+    if (!caseId || !generatingRunId || !descriptor) return;
     setDownloading(kind);
     setDownloadFailure(null);
     try {
-      if (kind === 'markdown') {
-        await downloadMarkdownReport(caseId);
-      } else {
-        await downloadManifestReport(caseId);
-      }
+      await downloadInvestigationRunArtifact(caseId, generatingRunId, descriptor);
     } catch (error) {
       setDownloadFailure({
         kind,
@@ -702,9 +931,18 @@ const ReportTab: React.FC<ReportTabProps> = ({ caseId, refreshToken = 0 }) => {
       break;
     default:
       body = (
-        <article className="report-canvas glass-panel" data-testid="report-content" data-report-state="ready">
-          <div className="markdown-body">{renderBlocks(blocks)}</div>
-        </article>
+        <>
+          <ReportProvenance
+            generatingRunId={generatingRunId}
+            publishedAt={publishedAt}
+            readAt={lastFetched}
+            analysis={reportAnalysis}
+            newerRun={newerUnpublishedRuns[0] ?? null}
+          />
+          <article className="report-canvas glass-panel" data-testid="report-content" data-report-state="ready">
+            <div className="markdown-body">{renderBlocks(blocks)}</div>
+          </article>
+        </>
       );
       break;
   }
@@ -721,6 +959,11 @@ const ReportTab: React.FC<ReportTabProps> = ({ caseId, refreshToken = 0 }) => {
     const pinLastFetched = artifactsUpdatedAt
       ? new Date(artifactsUpdatedAt).toLocaleTimeString()
       : null;
+    // The pinned view identifies its own pinned run only. The published time
+    // comes from that run's recorded report artifact, never from the current
+    // report or from this client's fetch time.
+    const pinnedPublishedAt =
+      descriptors.find((descriptor) => descriptor.type === 'report_markdown')?.publishedAt ?? null;
 
     let pinBody: React.ReactNode;
     if (!caseId) {
@@ -936,6 +1179,9 @@ const ReportTab: React.FC<ReportTabProps> = ({ caseId, refreshToken = 0 }) => {
           <span className="report-pin-identity__note">
             A grouped run ID identifies one investigation invocation; it is not a stage attempt ID.
           </span>
+          <span className="report-pin-identity__note" data-testid="report-pinned-published-at">
+            Published {formatRecordedTime(pinnedPublishedAt) ?? 'time not recorded'}
+          </span>
         </div>
 
         {artifactFailure && artifactFailure.missing ? (
@@ -1025,7 +1271,7 @@ const ReportTab: React.FC<ReportTabProps> = ({ caseId, refreshToken = 0 }) => {
             variant="secondary"
             size="md"
             icon={<FileJson size={16} />}
-            disabled={!report?.manifestPath || downloading !== null}
+            disabled={!currentManifestArtifact || downloading !== null}
             loading={downloading === 'manifest'}
             onClick={() => {
               void handleDownload('manifest');
@@ -1038,7 +1284,7 @@ const ReportTab: React.FC<ReportTabProps> = ({ caseId, refreshToken = 0 }) => {
             variant="primary"
             size="md"
             icon={<Download size={16} />}
-            disabled={!report?.markdownPath || downloading !== null}
+            disabled={!currentMarkdownArtifact || downloading !== null}
             loading={downloading === 'markdown'}
             onClick={() => {
               void handleDownload('markdown');
@@ -1054,6 +1300,46 @@ const ReportTab: React.FC<ReportTabProps> = ({ caseId, refreshToken = 0 }) => {
         The report currently stored for this case. Opening this view and retrying performs reads
         only; nothing is regenerated.
       </p>
+
+      {!pinMode && currentArtifactsUnavailable ? (
+        <Card
+          variant="bordered"
+          padding="md"
+          className="report-state report-state--unavailable"
+          data-testid="report-artifacts-unavailable"
+          role="status"
+        >
+          <Badge variant="warning" size="sm">Artifact list unavailable</Badge>
+          <p>
+            The published artifact list for this report's generating run could not be read, so
+            downloads are disabled. Nothing is substituted or regenerated.
+          </p>
+          <Button variant="secondary" size="sm" onClick={retryRead}>
+            Retry artifact read
+          </Button>
+        </Card>
+      ) : null}
+
+      {!pinMode && legacyCurrentReport ? (
+        <Card
+          variant="bordered"
+          padding="md"
+          className="report-state report-state--unavailable"
+          data-testid="report-current-unavailable"
+          data-report-state="legacy-unavailable"
+          role="status"
+        >
+          <Badge variant="warning" size="sm">Current report unavailable</Badge>
+          <p>
+            This record points at a stored report path but does not prove which grouped run
+            published it, so the preview and downloads are unavailable. Nothing is substituted.
+          </p>
+          <p>
+            Publish a verifiable report with{' '}
+            <code>uv run triangulate case rerun &lt;case-id&gt; --replay --from report</code>.
+          </p>
+        </Card>
+      ) : null}
 
       {downloadFailure && (
         <Card

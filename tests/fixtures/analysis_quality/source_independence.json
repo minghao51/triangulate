@@ -1,0 +1,53 @@
+{
+  "version": "analysis-quality-eval-v1",
+  "category": "source_independence",
+  "limits": [
+    "Deterministic source-identity policy only (P01 v1): identical normalized URL, identical known publisher key, or an identical long-text fingerprint.",
+    "Near-duplicate and semantic syndication detection is not implemented, so absence of a group is not proof of independence.",
+    "A human label here is a policy expectation, not a fact about the real world."
+  ],
+  "cases": [
+    {
+      "id": "syndicated_same_publisher_is_one_dependency_group",
+      "label": "Two articles republished by the same publisher (human label: dependent)",
+      "articles": [
+        {
+          "id": "art-1",
+          "url": "https://wire.example/story?utm_source=a",
+          "metadata": {"publisher_key": "wire-service"},
+          "text": "PLACEHOLDER"
+        },
+        {
+          "id": "art-2",
+          "url": "https://mirror.example/story",
+          "metadata": {"publisher_key": "wire-service"},
+          "text": "DIFFERENT TEXT"
+        }
+      ],
+      "expected": {"same_group": true, "reason_code": "same_publisher"}
+    },
+    {
+      "id": "same_url_with_tracking_is_one_dependency_group",
+      "label": "One URL with tracking parameters (human label: the same record)",
+      "articles": [
+        {"id": "art-1", "url": "https://news.example/story", "metadata": {}, "text": "PLACEHOLDER"},
+        {
+          "id": "art-2",
+          "url": "https://news.example/story?utm_campaign=feed&fbclid=abc",
+          "metadata": {},
+          "text": "DIFFERENT TEXT"
+        }
+      ],
+      "expected": {"same_group": true, "reason_code": "same_source_url"}
+    },
+    {
+      "id": "distinct_publishers_are_not_grouped",
+      "label": "Two unrelated publishers (human label: independent records)",
+      "articles": [
+        {"id": "art-1", "url": "https://alpha.example/story", "metadata": {}, "text": "ALPHA TEXT"},
+        {"id": "art-2", "url": "https://beta.example/story", "metadata": {}, "text": "BETA TEXT"}
+      ],
+      "expected": {"same_group": false, "reason_code": null}
+    }
+  ]
+}

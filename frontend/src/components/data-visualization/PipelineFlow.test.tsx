@@ -165,3 +165,94 @@ describe('PipelineFlow stage outcomes', () => {
     expect(node.getAttribute('aria-pressed')).toBe('true');
   });
 });
+
+// ---------------------------------------------------------------------------
+// A04 — mobile-first stage list: one comfortable target per stage, readable
+// labels inside it, and collapsed (not repeated) caveat copy.
+// ---------------------------------------------------------------------------
+
+describe('PipelineFlow mobile-first stage targets', () => {
+  it('makes each stage label part of its own target', () => {
+    render(
+      <PipelineFlow
+        currentStage="INVESTIGATE"
+        runHistory={[run({ stage: 'INVESTIGATE', status: 'error' })]}
+      />
+    );
+
+    const stage = stageLabel('INVESTIGATE');
+    expect(stage.textContent).toContain('INVESTIGATE');
+    expect(stage.textContent).toContain('Error');
+    expect(stage.textContent).toContain('Last recorded case stage');
+    // The ordinal is part of the accessible name, not a floating overlay.
+    expect(stage.textContent).toContain('4');
+    expect(stage.getAttribute('aria-pressed')).toBe('false');
+    expect(stage.className).toContain('pipeline-flow-stage-target');
+  });
+
+  it('keeps the stage order in the DOM and labels it as configured order', () => {
+    render(<PipelineFlow currentStage="RETRIEVE" runHistory={[]} />);
+
+    const order = Array.from(
+      document.querySelectorAll('.pipeline-flow-stage-target')
+    ).map((element) => element.getAttribute('data-stage'));
+    expect(order).toEqual([
+      'BOOTSTRAP',
+      'RETRIEVE',
+      'TRIAGE',
+      'INVESTIGATE',
+      'ARBITRATE',
+      'REPORT',
+      'REVIEW',
+    ]);
+
+    const legend = screen.getByTestId('pipeline-flow-order-legend');
+    expect(legend.textContent).toMatch(/configured order/i);
+    expect(legend.textContent).toMatch(/recorded/i);
+  });
+
+  it('collapses the repeated caveat into one disclosure instead of restating it', () => {
+    const { container } = render(<PipelineFlow currentStage="REVIEW" runHistory={[]} />);
+
+    const disclosures = container.querySelectorAll('details.pipeline-flow-caveat');
+    expect(disclosures).toHaveLength(1);
+    expect(disclosures[0].querySelector('summary')?.textContent).toMatch(/recorded vs configured/i);
+    // The full caveat sentence appears exactly once in the component.
+    expect(
+      screen.getAllByText(/Stage states come from saved stage attempts/i)
+    ).toHaveLength(1);
+  });
+
+  it('shows recorded status, time and message as separate details for a stage', () => {
+    render(
+      <PipelineFlow
+        currentStage="RETRIEVE"
+        runHistory={[
+          run({
+            id: 'err-1',
+            stage: 'RETRIEVE',
+            status: 'error',
+            message: 'extraction unavailable',
+            durationMs: 0,
+          }),
+        ]}
+      />
+    );
+
+    fireEvent.click(stageLabel('RETRIEVE'));
+
+    const attempt = document.querySelector('[data-attempt-id="err-1"]');
+    expect(attempt?.querySelector('[data-attempt-status]')?.textContent).toBe('Error');
+    expect(attempt?.querySelector('[data-attempt-duration-kind]')?.getAttribute(
+      'data-attempt-duration-kind'
+    )).toBe('zero');
+    expect(attempt?.querySelector('time')?.getAttribute('datetime')).toBe(
+      '2026-03-19T10:00:00.000Z'
+    );
+    expect(attempt?.textContent).toContain('extraction unavailable');
+    // The message is a detail, never the status itself.
+    expect(attempt?.querySelector('[data-attempt-status]')?.textContent).not.toContain(
+      'extraction unavailable'
+    );
+  });
+});

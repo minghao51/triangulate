@@ -71,6 +71,103 @@ class CaseRunContext:
     stage_outcomes: list[dict[str, Any]] = field(default_factory=list)
     # R02 case writer token for this invocation (``None`` for direct stage calls).
     owner_token: str | None = None
+    # A05 rerun provenance. ``intent`` is resume/replay/recompute; the declared
+    # stage is what the operator asked for while ``requested_start_stage`` is the
+    # effective stage this invocation actually starts at.
+    rerun_intent: str | None = None
+    declared_start_stage: CaseStageName | None = None
+    source_run_id: str | None = None
+    source_checkpoint: dict[str, Any] | None = None
+    article_scope: dict[str, Any] | None = None
+    # A06 analysis axis: a versioned observation of what this invocation's
+    # extraction actually produced. ``None`` means it has not been derived yet
+    # (for example a report-only rerun, which reuses proven earlier analysis).
+    analysis_observation: dict[str, Any] | None = None
+
+
+MONITOR_OUTCOME_SUCCEEDED = "succeeded"
+MONITOR_OUTCOME_PAUSED = "paused"
+MONITOR_OUTCOME_FAILED = "failed"
+MONITOR_OUTCOME_INTERRUPTED = "interrupted"
+
+
+@dataclass(frozen=True)
+class MonitorTopicOutcome:
+    """Terminal classification of one configured topic in one monitor cycle.
+
+    ``outcome`` comes from the grouped investigation run of *this* invocation
+    (identified by ``run_id``), never from the case status or from an earlier
+    run found by query. ``case_id``/``run_id`` stay ``None`` when the failure
+    happened before those records existed.
+    """
+
+    index: int
+    query: str
+    outcome: str
+    case: TopicCase | None = None
+    case_id: str | None = None
+    run_id: str | None = None
+    run_status: str | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class MonitorCycleReport:
+    """Per-topic outcomes of one monitor cycle, in configured input order.
+
+    ``outcomes`` holds only the topics that were attempted: an interruption
+    stops the cycle, so later topics are reported as not attempted through
+    ``requested`` rather than invented as a status.
+    """
+
+    outcomes: tuple[MonitorTopicOutcome, ...] = ()
+    requested: int = 0
+
+    def counts(self) -> dict[str, int]:
+        counts = {
+            "topics": len(self.outcomes),
+            MONITOR_OUTCOME_SUCCEEDED: 0,
+            MONITOR_OUTCOME_PAUSED: 0,
+            MONITOR_OUTCOME_FAILED: 0,
+            MONITOR_OUTCOME_INTERRUPTED: 0,
+        }
+        for outcome in self.outcomes:
+            if outcome.outcome in counts:
+                counts[outcome.outcome] += 1
+        return counts
+
+    def has_failures(self) -> bool:
+        counts = self.counts()
+        return bool(counts[MONITOR_OUTCOME_FAILED] or counts[MONITOR_OUTCOME_INTERRUPTED])
+
+    def summary_line(self) -> str:
+        counts = self.counts()
+        return (
+            f"{counts['topics']} topic(s): {counts[MONITOR_OUTCOME_SUCCEEDED]} succeeded, "
+            f"{counts[MONITOR_OUTCOME_PAUSED]} paused, "
+            f"{counts[MONITOR_OUTCOME_FAILED]} failed, "
+            f"{counts[MONITOR_OUTCOME_INTERRUPTED]} interrupted"
+        )
+
+    def diagnostic_lines(self) -> list[str]:
+        lines: list[str] = []
+        for outcome in self.outcomes:
+            if outcome.outcome == MONITOR_OUTCOME_SUCCEEDED:
+                continue
+            parts = [f"{outcome.outcome} topic #{outcome.index + 1} {outcome.query}"]
+            if outcome.case_id:
+                parts.append(f"case={outcome.case_id}")
+            if outcome.run_id:
+                parts.append(f"run={outcome.run_id}")
+            if outcome.error:
+                parts.append(f"error={outcome.error}")
+            lines.append(" | ".join(parts))
+        unattempted = self.requested - len(self.outcomes)
+        if unattempted > 0:
+            lines.append(
+                f"{unattempted} topic(s) not attempted after an interruption"
+            )
+        return lines
 
 
 def _utcnow() -> datetime:

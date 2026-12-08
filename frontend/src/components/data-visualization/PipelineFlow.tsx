@@ -1,11 +1,27 @@
 import React, { useState } from 'react';
-import type { CaseStage, RunHistoryItem } from '../../types/backend-models';
+import type {
+  CaseStage,
+  RunHistoryItem,
+  StageAttemptSummary,
+} from '../../types/backend-models';
 import Card, { CardHeader, CardTitle, CardBody } from '../design-system/Card';
+import RecordedTimeLabel from '../design-system/RecordedTimeLabel';
+import {
+  describeRecordedDuration,
+  describeRunStatus,
+} from '../design-system/recorded-values';
 import './PipelineFlow.css';
 
 export interface PipelineFlowProps {
   currentStage: CaseStage;
   runHistory: RunHistoryItem[];
+  /**
+   * Server-computed latest attempt per stage. When supplied, the stage outcome
+   * comes from here instead of being re-derived from the (possibly paged)
+   * attempt list, so a stage whose last attempt is on another page is still
+   * honest. `latestDeterminable === false` renders as unrecorded, never guessed.
+   */
+  stageSummaries?: StageAttemptSummary[];
   onStageClick?: (stage: CaseStage) => void;
   className?: string;
 }
@@ -106,19 +122,28 @@ const recordedModels = (stage: CaseStage, runHistory: RunHistoryItem[]): string 
   return models.length > 0 ? models.join(', ') : 'Not provided';
 };
 
-const formatDuration = (durationMs: number | null): string => {
-  if (durationMs === null || durationMs === undefined) return 'Not recorded';
-  if (!Number.isFinite(durationMs) || durationMs < 0) return 'Invalid duration';
-  return `${(durationMs / 1000).toFixed(2)}s`;
-};
-
 export const PipelineFlow: React.FC<PipelineFlowProps> = ({
   currentStage,
   runHistory,
+  stageSummaries,
   onStageClick,
   className = '',
 }) => {
   const [selectedStage, setSelectedStage] = useState<CaseStage | null>(null);
+  const summaryByStage = new Map(
+    (stageSummaries ?? []).map((summary) => [summary.stage, summary])
+  );
+  const outcomeFor = (stage: CaseStage): StageOutcome => {
+    const summary = summaryByStage.get(stage);
+    if (!summary) return getStageOutcome(stage, runHistory);
+    if (!summary.latestDeterminable || !summary.latest) return 'unrecorded';
+    return mapStatus(summary.latest.status);
+  };
+  const attemptsTotalFor = (stage: CaseStage): number => {
+    const summary = summaryByStage.get(stage);
+    if (summary) return summary.attemptsTotal;
+    return runHistory.filter((run) => run.stage === stage).length;
+  };
 
   const handleStageClick = (stage: CaseStage) => {
     setSelectedStage(stage);
@@ -126,24 +151,41 @@ export const PipelineFlow: React.FC<PipelineFlowProps> = ({
   };
 
   return (
-    <div className={className}>
-      <Card>
+    <div className={`pipeline-flow ${className}`.trim()}>
+      <Card className="pipeline-flow-card">
         <CardHeader>
           <CardTitle>Pipeline Progress</CardTitle>
         </CardHeader>
 
         <CardBody>
-          <p className="pipeline-flow-note">
-            Stage states come from saved stage attempts. The order below is the configured workflow
-            order, not evidence that a stage ran.
+          {/* One compact, always-visible legend keeps recorded and configured
+              facts distinct; the longer caveat lives in one disclosure instead
+              of being repeated as a paragraph above and below the track. */}
+          <p className="pipeline-flow-legend" data-testid="pipeline-flow-order-legend">
+            <span className="pipeline-flow-legend-item">
+              <span className="pipeline-flow-legend-key" aria-hidden="true">1–7</span>
+              Configured order
+            </span>
+            <span className="pipeline-flow-legend-item">
+              <span className="pipeline-flow-legend-key" aria-hidden="true">✓ ✕ ●</span>
+              State recorded on saved stage attempts
+            </span>
           </p>
+
+          <details className="pipeline-flow-caveat">
+            <summary>How to read this: recorded vs configured</summary>
+            <p className="pipeline-flow-note">
+              Stage states come from saved stage attempts. The order below is the configured
+              workflow order, not evidence that a stage ran.
+            </p>
+          </details>
 
           <div className="pipeline-flow-track">
             <div className="pipeline-flow-line" aria-hidden="true" />
 
             <ol className="pipeline-flow-stages">
               {STAGES.map((stage, index) => {
-                const outcome = getStageOutcome(stage, runHistory);
+                const outcome = outcomeFor(stage);
                 const isPointer = stage === currentStage;
                 const isSelected = selectedStage === stage;
 
@@ -151,26 +193,40 @@ export const PipelineFlow: React.FC<PipelineFlowProps> = ({
                   <li key={stage} className="pipeline-flow-stage">
                     <button
                       type="button"
+                      data-stage={stage}
+                      data-outcome={outcome}
                       aria-label={`Stage ${stage}: ${OUTCOME_LABELS[outcome]}${isPointer ? ', last recorded case stage' : ''}`}
                       aria-pressed={isSelected}
                       onClick={() => handleStageClick(stage)}
-                      className={`pipeline-flow-node pipeline-flow-node--${outcome} ${isSelected ? 'pipeline-flow-node--selected' : ''}`}
+                      className={`pipeline-flow-stage-target pipeline-flow-stage-target--${outcome} ${isSelected ? 'pipeline-flow-stage-target--selected' : ''}`}
                     >
-                      <span className="pipeline-flow-node-index" aria-hidden="true">{index + 1}</span>
-                      <span className="pipeline-flow-node-state" aria-hidden="true">
-                        {outcome === 'success' ? '✓' : outcome === 'error' ? '✕' : outcome === 'running' ? '●' : '–'}
+                      <span className="pipeline-flow-node" aria-hidden="true">
+                        <span className="pipeline-flow-node-index">{index + 1}</span>
+                        <span className="pipeline-flow-node-state">
+                          {outcome === 'success'
+                            ? '✓'
+                            : outcome === 'error'
+                              ? '✕'
+                              : outcome === 'running'
+                                ? '●'
+                                : '–'}
+                        </span>
+                      </span>
+
+                      <span className="pipeline-flow-stage-label">
+                        <span className="pipeline-flow-stage-name">{stage}</span>
+                        <span
+                          className={`pipeline-flow-stage-outcome pipeline-flow-stage-outcome--${outcome}`}
+                        >
+                          {OUTCOME_LABELS[outcome]}
+                        </span>
+                        {isPointer && (
+                          <span className="pipeline-flow-stage-pointer">
+                            Last recorded case stage
+                          </span>
+                        )}
                       </span>
                     </button>
-
-                    <div className="pipeline-flow-stage-label">
-                      <div className="pipeline-flow-stage-name">{stage}</div>
-                      <div className={`pipeline-flow-stage-outcome pipeline-flow-stage-outcome--${outcome}`}>
-                        {OUTCOME_LABELS[outcome]}
-                      </div>
-                      {isPointer && (
-                        <div className="pipeline-flow-stage-pointer">Last recorded case stage</div>
-                      )}
-                    </div>
                   </li>
                 );
               })}
@@ -185,7 +241,7 @@ export const PipelineFlow: React.FC<PipelineFlowProps> = ({
                 <div>
                   <div className="pipeline-flow-detail-label">Recorded outcome</div>
                   <div className="pipeline-flow-detail-value">
-                    {OUTCOME_LABELS[getStageOutcome(selectedStage, runHistory)]}
+                    {OUTCOME_LABELS[outcomeFor(selectedStage)]}
                   </div>
                 </div>
                 <div>
@@ -195,7 +251,7 @@ export const PipelineFlow: React.FC<PipelineFlowProps> = ({
                 <div>
                   <div className="pipeline-flow-detail-label">Saved attempts</div>
                   <div className="pipeline-flow-detail-value">
-                    {runHistory.filter((run) => run.stage === selectedStage).length}
+                    {attemptsTotalFor(selectedStage)}
                   </div>
                 </div>
               </div>
@@ -203,20 +259,63 @@ export const PipelineFlow: React.FC<PipelineFlowProps> = ({
               <div className="pipeline-flow-attempts">
                 <div className="pipeline-flow-detail-label">Recorded attempts</div>
                 {runHistory.filter((run) => run.stage === selectedStage).length === 0 ? (
-                  <div className="pipeline-flow-empty">No attempt is recorded for this stage.</div>
+                  <div className="pipeline-flow-empty">
+                    {attemptsTotalFor(selectedStage) > 0
+                      ? `${attemptsTotalFor(selectedStage)} attempt(s) are recorded for this stage, none on the current page.`
+                      : 'No attempt is recorded for this stage.'}
+                  </div>
                 ) : (
                   <ul className="pipeline-flow-attempt-list">
                     {runHistory
                       .filter((run) => run.stage === selectedStage)
-                      .map((run) => (
-                        <li key={run.id} className="pipeline-flow-attempt">
-                          <span className="pipeline-flow-attempt-model">{run.model || 'Model not recorded'}</span>
-                          <span className="pipeline-flow-attempt-meta">
-                            {formatDuration(run.durationMs)} · {run.status}
-                            {run.fallbackCount > 0 ? ` · ${run.fallbackCount} fallback` : ''}
-                          </span>
-                        </li>
-                      ))}
+                      .map((run) => {
+                        const duration = describeRecordedDuration(run.durationMs);
+                        const status = describeRunStatus(run.status);
+
+                        return (
+                          <li
+                            key={run.id}
+                            className="pipeline-flow-attempt"
+                            data-attempt-id={run.id}
+                          >
+                            <span className="pipeline-flow-attempt-head">
+                              <span className="pipeline-flow-attempt-model">
+                                {run.model || 'Model not recorded'}
+                              </span>
+                              <span
+                                className={`pipeline-flow-attempt-status pipeline-flow-attempt-status--${status.kind}`}
+                                data-attempt-status
+                                data-status-kind={status.kind}
+                              >
+                                {status.label}
+                              </span>
+                            </span>
+
+                            <span
+                              className="pipeline-flow-attempt-meta"
+                              data-attempt-duration-kind={duration.kind}
+                            >
+                              {`${duration.text} · ${run.status}${
+                                run.fallbackCount > 0
+                                  ? ` · ${run.fallbackCount} fallback`
+                                  : ''
+                              }`}
+                            </span>
+
+                            {run.message ? (
+                              <p className="pipeline-flow-attempt-detail" data-attempt-detail>
+                                <span className="pipeline-flow-attempt-detail-label">Detail</span>
+                                {run.message}
+                              </p>
+                            ) : null}
+
+                            <RecordedTimeLabel
+                              className="pipeline-flow-attempt-time"
+                              value={run.timestamp}
+                            />
+                          </li>
+                        );
+                      })}
                   </ul>
                 )}
               </div>

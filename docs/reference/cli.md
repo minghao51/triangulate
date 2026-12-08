@@ -83,7 +83,101 @@ uv run triangulate interactive
   created; the HTTP `GET .../evaluation` reader never generates one.
 - `case exception` accepts `--action/-a` of `resolve`, `defer` or `reopen`, with
   optional `--notes/-n`.
-- `case rerun` accepts `--from` (default `retrieve`).
+- `case rerun` accepts `--from` (default `retrieve` for recompute),
+  `--resume`, and `--replay`. See [Rerun intents](#rerun-intents) below.
+
+## Pipeline Outcomes and Exit Codes
+
+`run-pipeline` runs the topics in `./topics.yaml` once and reports the terminal
+status of **this invocation** for every configured topic: the grouped
+investigation run it created, never the case status and never an earlier run.
+
+| Outcome | Meaning | Exit |
+| --- | --- | --- |
+| `succeeded` | This invocation's grouped run succeeded. | — |
+| `paused` | An intentional manual gate stopped the run (`paused`). Counted, not a failure. | — |
+| `failed` | A stage failed, the dispatch raised, or no grouped run row committed. Later topics still run. | 1 |
+| `interrupted` | The run is persisted `interrupted` or an interrupt writer superseded it. Later topics are not started. | 1 |
+
+- **0** — every configured topic succeeded or paused, or the configuration is a
+  valid empty list (an explicitly reported no-op).
+- **1** — at least one topic failed or was interrupted.
+- **2** — unusable configuration: missing/unreadable `topics.yaml`, malformed
+  YAML, a non-list `topics`, a non-mapping entry, a blank `query`, or an unusable
+  runtime `config.toml` (missing, unreadable, malformed TOML, a non-table `[ai]`
+  or `[database]` section, or a non-string/unsupported `[database].path`). Both
+  files are validated read-only before any database is created or migrated, so a
+  bad file cannot cause a partial run. A genuine storage/runtime failure while
+  initializing the service is an invocation failure (**1**), never exit 2.
+
+Human output prints per-outcome totals plus one line per non-success topic with
+its case and grouped-run IDs (omitted when they were never created) and a bounded
+error message.
+
+```bash
+uv run triangulate run-pipeline --json
+```
+
+`--json` prints exactly one JSON object on stdout and sends all diagnostics to
+stderr, so a scheduler can parse stdout unconditionally:
+
+```json
+{"command": "run-pipeline", "counts": {"topics": 2, "succeeded": 1, "paused": 0,
+  "failed": 1, "interrupted": 0}, "error": null, "exitCode": 1,
+  "outcome": "failed", "requestedTopics": 2,
+  "topics": [{"caseId": "…", "error": null, "index": 0, "outcome": "succeeded",
+  "query": "Topic A", "runId": "…", "runStatus": "succeeded"}, …]}
+```
+
+Keys are sorted and fixed (`command`, `counts`, `error`, `exitCode`, `outcome`,
+`requestedTopics`, `topics`; per topic `caseId`, `error`, `index`, `outcome`,
+`query`, `runId`, `runStatus`). `outcome` is one of `succeeded`, `paused`,
+`failed`, `interrupted`, `no-op` or `invalid-configuration`. Topic order is the
+configured order, `index` is the 0-based position, and `exitCode` matches the
+process exit code. Diagnostics are bounded and never include provider payloads or
+credentials.
+
+`fetch-topic` and `case rerun` keep their existing exit behavior for a
+completed invocation: they print the persisted status (including `FAILED`) and
+exit 0. A rerun that is rejected before creating an invocation (missing/stale
+checkpoint, unsatisfied manual gate, unsupported combination, or a conflicting
+writer) prints the reason and exits 1.
+
+## Rerun intents
+
+`case rerun` chooses what to reuse from the preceding invocation. Requested and
+effective stages, the intent, the source run/checkpoint and the article scope
+are persisted in the grouped run's existing `parameter_snapshot` and
+`coverage_details` (see
+[`../architecture/20261204-rerun-scope-contract.md`](../architecture/20261204-rerun-scope-contract.md)).
+
+```bash
+# Resume the latest failed/interrupted stage (or the stage after a manual gate).
+uv run triangulate case rerun <case-id> --resume
+
+# Replay an explicit stage over its recorded inputs (ordered TRIAGE selection).
+uv run triangulate case rerun <case-id> --replay --from investigate
+
+# Recompute a fresh scope (the historical default; --from defaults to retrieve).
+uv run triangulate case rerun <case-id> --from retrieve
+```
+
+- **Resume** selects the first `FAILED`, interrupted (`RUNNING`) or
+  never-attempted stage of the latest invocation, or the stage after a recorded
+  manual gate. A safe-mode gate with open exceptions is refused until they are
+  resolved; a `blocked` policy gate accepts the explicit resume. A terminal
+  successful invocation has nothing to resume and asks for `--replay` or an
+  explicit `--from`.
+- **Replay** reuses validated predecessor inputs. When entering downstream of
+  TRIAGE it uses the recorded ordered article IDs and parameters. If a body no
+  longer matches its checkpoint it proceeds over the planned IDs and reports
+  `exactContent=false` with the mismatched IDs; a missing ID is refused.
+- **Recompute** uses new parameters and records the new selection. A request at
+  `investigate` is extended back to `triage` (the stage that computes its
+  selection) and both stages are printed; it never reads every stored article.
+- A resume/replay never mutates a prior run, snapshot, artifact or review
+  decision, and a failed/paused invocation never overwrites the previous report.
+
 
 ## OSINT Import Commands
 

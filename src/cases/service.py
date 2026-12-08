@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import hashlib
 import json
 import logging
@@ -94,7 +95,15 @@ from src.storage.models import verification_status_value
 from src.storage.captures import build_capture_metadata, record_evidence_capture
 from src.storage.search import sync_evidence_index
 from src.storage.write_guard import OWNER_KIND_EVALUATION, OWNER_KIND_EVIDENCE
-from src.cases._support import CaseRunContext
+from src.cases._support import (
+    MONITOR_OUTCOME_FAILED,
+    MONITOR_OUTCOME_INTERRUPTED,
+    MONITOR_OUTCOME_PAUSED,
+    MONITOR_OUTCOME_SUCCEEDED,
+    CaseRunContext,
+    MonitorCycleReport,
+    MonitorTopicOutcome,
+)
 from src.cases._persistence import _persist_workflow_diagnostics
 from src.cases.evidence import (
     link_contribution,
@@ -105,6 +114,8 @@ from src.cases.comparison import (
     DEFAULT_COMPARISON_LIMIT,
     read_comparison,
 )
+from src.cases.artifact_reader import read_report_provenance
+from src.cases.current_report import CurrentReportReader
 from src.cases.history import (
     SNAPSHOT_IDENTITY_VERSION,
     SNAPSHOT_POLICY_VERSION,
@@ -144,6 +155,27 @@ STAGE_ORDER = [
     CaseStageName.ARBITRATE,
     CaseStageName.REPORT,
 ]
+
+# A05 rerun intents. ``resume`` derives its stage from the preceding invocation;
+# ``replay`` reuses the recorded scope of an explicitly chosen stage; ``recompute``
+# starts a fresh scope at (or before) the stage that computes the chosen inputs.
+RERUN_INTENT_RESUME = "resume"
+RERUN_INTENT_REPLAY = "replay"
+RERUN_INTENT_RECOMPUTE = "recompute"
+RERUN_INTENTS = frozenset(
+    {RERUN_INTENT_RESUME, RERUN_INTENT_REPLAY, RERUN_INTENT_RECOMPUTE}
+)
+
+# Durable predecessor checkpoint each stage consumes. Used only for provenance
+# metadata; the actual inputs stay in their existing tables/artifacts.
+INPUT_CHECKPOINT_STAGE = {
+    CaseStageName.BOOTSTRAP: None,
+    CaseStageName.RETRIEVE: CaseStageName.BOOTSTRAP,
+    CaseStageName.TRIAGE: CaseStageName.RETRIEVE,
+    CaseStageName.INVESTIGATE: CaseStageName.TRIAGE,
+    CaseStageName.ARBITRATE: CaseStageName.INVESTIGATE,
+    CaseStageName.REPORT: CaseStageName.ARBITRATE,
+}
 
 AUTOMATION_MODE_ALIASES = {
     "exceptions_only": "safe",
@@ -242,6 +274,278 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+# ---------------------------------------------------------------------------
+# A06: independent analysis axis and publication policy
+#
+# Acquisition (``retrievalCoverage``), execution (run status/stage outcomes) and
+# analysis (this observation) are recorded as separate axes. Nothing here changes
+# ``InvestigationRun.status``/``coverage`` meaning for existing clients: the
+# analysis verdict lives inside the existing ``coverage_details`` JSON under a
+# versioned key. No migration, table or enum was added.
+# ---------------------------------------------------------------------------
+
+ANALYSIS_OBSERVATION_VERSION = "analysis-observation-v1"
+ANALYSIS_PUBLICATION_POLICY = "require-usable-analysis-v1"
+
+ANALYSIS_COVERAGE_COMPLETE = "complete"
+ANALYSIS_COVERAGE_PARTIAL = "partial"
+ANALYSIS_COVERAGE_NONE = "none"
+ANALYSIS_COVERAGE_UNKNOWN = "unknown"
+
+ANALYSIS_STATUS_VALID = "valid"
+ANALYSIS_STATUS_VALIDATED_EMPTY = "validatedEmpty"
+ANALYSIS_STATUS_FALLBACK = "fallback"
+ANALYSIS_STATUS_UNAVAILABLE = "unavailable"
+ANALYSIS_STATUS_UNKNOWN = "unknown"
+
+_ANALYSIS_USABLE_STATUSES = frozenset(
+    {ANALYSIS_STATUS_VALID, ANALYSIS_STATUS_VALIDATED_EMPTY}
+)
+# Extraction outcomes that prove the analysis attempt happened but did not
+# produce a usable result. ``unknown`` is *not* here: a legacy caller cannot
+# prove a failure any more than it can prove a success.
+_ANALYSIS_UNUSABLE_STATUSES = frozenset(
+    {ANALYSIS_STATUS_FALLBACK, ANALYSIS_STATUS_UNAVAILABLE}
+)
+_ANALYSIS_MAX_REASON_CODES = 12
+
+_ANALYSIS_STATUS_BY_OUTCOME = {
+    "valid": ANALYSIS_STATUS_VALID,
+    "empty": ANALYSIS_STATUS_VALIDATED_EMPTY,
+    "fallback": ANALYSIS_STATUS_FALLBACK,
+    "unavailable": ANALYSIS_STATUS_UNAVAILABLE,
+}
+
+
+def _analysis_status_for_event(event: dict[str, Any]) -> tuple[str, str | None]:
+    """Return the analysis status and factual reason code for one event.
+
+    Only a recorded extraction outcome can classify an article. A caller that
+    supplies claims without an outcome stays ``unknown``: it can prove neither a
+    usable structured extraction nor a fallback.
+    """
+    outcome = event.get("extraction_outcome")
+    if not isinstance(outcome, dict):
+        return ANALYSIS_STATUS_UNKNOWN, None
+    raw_status = outcome.get("status")
+    status = _ANALYSIS_STATUS_BY_OUTCOME.get(str(raw_status))
+    if status is None:
+        return ANALYSIS_STATUS_UNKNOWN, None
+    reason = outcome.get("reason")
+    return status, (str(reason) if isinstance(reason, str) and reason else None)
+
+
+def _analysis_requested_count(article_scope: dict[str, Any] | None) -> int | None:
+    """The recorded requested analysis scope, or ``None`` when it is unknown.
+
+    A05 records ``selectedCount`` for every claimed scope, including a recorded
+    zero-article selection. A missing scope object is unknown, never zero.
+    """
+    if not isinstance(article_scope, dict):
+        return None
+    selected = article_scope.get("selectedCount")
+    if isinstance(selected, bool) or not isinstance(selected, int) or selected < 0:
+        return None
+    return selected
+
+
+def analysis_observation(
+    events: list[dict[str, Any]] | None,
+    article_scope: dict[str, Any] | None,
+    *,
+    preserved_claim_count: int = 0,
+    reused_from_run_id: str | None = None,
+    fresh: bool | None = True,
+    observed: bool = True,
+) -> dict[str, Any]:
+    """Derive the versioned analysis observation for one invocation.
+
+    Counts come only from recorded per-article extraction outcomes. Preserved
+    earlier claims are never counted as fresh analysis: they are reported as
+    ``preservedClaimCount`` and the upgrade to a usable result is never inferred
+    from them. ``skipped``/``unattempted`` account for requested scope this
+    invocation did not attempt; they are not successes.
+    """
+    event_list = [event for event in (events or []) if isinstance(event, dict)]
+    counts = {
+        "requested": _analysis_requested_count(article_scope),
+        "attempted": len(event_list),
+        "valid": 0,
+        "validatedEmpty": 0,
+        "fallback": 0,
+        "unavailable": 0,
+        "unknown": 0,
+        "skipped": 0,
+        "unattempted": 0,
+        "eventsWithClaims": 0,
+        "usable": 0,
+        "freshClaimCount": 0,
+    }
+    reason_codes: list[str] = []
+    articles: list[dict[str, Any]] = []
+    for event in event_list:
+        status, reason = _analysis_status_for_event(event)
+        claims = event.get("claims")
+        claim_count = len(claims) if isinstance(claims, list) else 0
+        if status == ANALYSIS_STATUS_VALIDATED_EMPTY:
+            counts["validatedEmpty"] += 1
+        else:
+            counts[status] += 1
+        if claim_count:
+            counts["eventsWithClaims"] += 1
+        if status in _ANALYSIS_USABLE_STATUSES:
+            counts["usable"] += 1
+            counts["freshClaimCount"] += claim_count
+        if reason:
+            reason_codes.append(reason)
+        articles.append(
+            {
+                "articleId": event.get("case_article_id"),
+                "eventId": event.get("id"),
+                "status": status,
+                "reason": reason,
+                "claimCount": claim_count,
+                "fresh": (
+                    True
+                    if status in _ANALYSIS_USABLE_STATUSES
+                    else False
+                    if status in _ANALYSIS_UNUSABLE_STATUSES
+                    else None
+                ),
+            }
+        )
+
+    requested = counts["requested"]
+    attempted = counts["attempted"]
+    effective_requested = requested if requested is not None else attempted
+    counts["unattempted"] = max(0, effective_requested - attempted)
+    counts["skipped"] = counts["unattempted"]
+
+    unusable = (
+        counts["fallback"] + counts["unavailable"] + counts["unknown"]
+    )
+    if not observed:
+        coverage = ANALYSIS_COVERAGE_UNKNOWN
+    elif effective_requested == 0:
+        coverage = ANALYSIS_COVERAGE_COMPLETE
+        reason_codes.append("no_articles_selected")
+    elif counts["usable"] == 0:
+        coverage = (
+            ANALYSIS_COVERAGE_UNKNOWN
+            if unusable == counts["unknown"] and counts["unknown"]
+            else ANALYSIS_COVERAGE_NONE
+        )
+    elif counts["usable"] >= effective_requested and unusable == 0 and counts["unattempted"] == 0:
+        coverage = ANALYSIS_COVERAGE_COMPLETE
+    else:
+        coverage = ANALYSIS_COVERAGE_PARTIAL
+
+    if coverage == ANALYSIS_COVERAGE_PARTIAL:
+        reason_codes.append("degraded_analysis")
+    elif coverage == ANALYSIS_COVERAGE_NONE:
+        reason_codes.append("no_usable_analysis")
+    elif coverage == ANALYSIS_COVERAGE_UNKNOWN:
+        # No recorded outcome can classify the analysis: an unobserved attempt
+        # and an unclassifiable one are both unknown, never a success.
+        reason_codes.append("analysis_unobserved")
+    if fresh is False:
+        reason_codes.append(
+            "reused_analysis" if reused_from_run_id else "unproven_analysis"
+        )
+
+    notice = _analysis_notice(
+        coverage=coverage, counts=counts, fresh=fresh, reused_from_run_id=reused_from_run_id
+    )
+    exact_content = (
+        article_scope.get("exactContent") if isinstance(article_scope, dict) else None
+    )
+    return {
+        "version": ANALYSIS_OBSERVATION_VERSION,
+        "policyVersion": ANALYSIS_PUBLICATION_POLICY,
+        "observed": bool(observed),
+        "coverage": coverage,
+        "counts": counts,
+        "reasonCodes": sorted(set(reason_codes))[:_ANALYSIS_MAX_REASON_CODES],
+        "articles": articles,
+        "preservedClaimCount": max(0, int(preserved_claim_count or 0)),
+        "fresh": fresh,
+        "reusedFromRunId": reused_from_run_id,
+        "exactContent": exact_content,
+        "notice": notice,
+    }
+
+
+def _analysis_notice(
+    *,
+    coverage: str,
+    counts: dict[str, Any],
+    fresh: bool | None,
+    reused_from_run_id: str | None,
+) -> str | None:
+    """One bounded, factual disclosure sentence (or ``None`` when complete)."""
+    requested = counts.get("requested")
+    scope = f"{requested} requested article(s)" if isinstance(requested, int) else "the requested articles"
+    if coverage == ANALYSIS_COVERAGE_COMPLETE and requested == 0 and fresh is not False:
+        # A recorded empty selection is a complete zero-article scope. Say so
+        # plainly instead of letting "complete" imply evidence was analysed.
+        return "No articles were selected for analysis, so this run analysed nothing."
+    if coverage == ANALYSIS_COVERAGE_PARTIAL:
+        degraded = (
+            counts.get("fallback", 0)
+            + counts.get("unavailable", 0)
+            + counts.get("unknown", 0)
+            + counts.get("unattempted", 0)
+        )
+        return (
+            f"Degraded analysis: {counts.get('usable', 0)} of {scope} produced a "
+            f"usable extraction (valid or validated empty) and {degraded} did not. "
+            "Claims carried forward from earlier runs are not fresh analysis of "
+            "this run."
+        )
+    if coverage == ANALYSIS_COVERAGE_NONE:
+        return (
+            f"No usable analysis: none of {scope} produced a usable extraction "
+            "(valid claims or a validated empty result), so this run is not a "
+            "successful analysis of its scope."
+        )
+    if fresh is False:
+        if reused_from_run_id:
+            return (
+                "Analysis reused from an earlier run; this invocation did not "
+                "re-extract the articles, so the result is not fresh."
+            )
+        return (
+            "Analysis was not re-extracted by this invocation and no earlier "
+            "observation proves what it reused; the analysis state is unknown."
+        )
+    return None
+
+
+def analysis_publication_decision(observation: dict[str, Any]) -> dict[str, Any]:
+    """The approved publication decision for one analysis observation.
+
+    Withholding is limited to a non-empty requested scope whose analysis
+    coverage is ``none``. A zero-article scope, an unobserved/legacy run and a
+    partial result all keep the pre-existing publication behaviour.
+    """
+    coverage = observation.get("coverage")
+    counts = observation.get("counts") or {}
+    requested = counts.get("requested")
+    withhold = coverage == ANALYSIS_COVERAGE_NONE and bool(requested)
+    return {
+        "policyVersion": ANALYSIS_PUBLICATION_POLICY,
+        "withhold": withhold,
+        "degraded": coverage == ANALYSIS_COVERAGE_PARTIAL,
+        "reasonCode": "no_usable_analysis" if withhold else None,
+        "message": (
+            "Analysis produced no usable result for a non-empty requested scope; "
+            "the report, snapshot, delta and published pointers were withheld."
+            if withhold
+            else None
+        ),
+    }
+
+
 def _slugify(value: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
     return slug or "case"
@@ -263,6 +567,38 @@ def _parse_timestamp(value: Any) -> datetime:
 def _fingerprint_article(article: dict[str, Any]) -> str:
     payload = f"{article.get('url','')}|{article.get('title','')}|{article.get('source','')}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _article_body_for_digest(article: Any) -> str | None:
+    """The same canonical body the investigator would receive, if known."""
+    raw_payload = getattr(article, "raw_payload", None) or {}
+    if isinstance(raw_payload, dict) and "content" in raw_payload:
+        body = raw_payload.get("content")
+    else:
+        body = getattr(article, "content", None)
+    if body is None:
+        return None
+    return body if isinstance(body, str) else str(body)
+
+
+def _article_content_digest(article: Any) -> str | None:
+    """SHA-256 of the normalized body, or ``None`` when the body is unknown."""
+    body = _article_body_for_digest(article)
+    if body is None:
+        return None
+    return hashlib.sha256(normalize_capture_text(body).encode("utf-8")).hexdigest()
+
+
+def _article_payload_digest(payload: dict[str, Any]) -> str | None:
+    """Digest a retrieval-artifact article payload the same way as a row."""
+    body = payload.get("content")
+    if body is None:
+        return None
+    return hashlib.sha256(
+        normalize_capture_text(body if isinstance(body, str) else str(body)).encode(
+            "utf-8"
+        )
+    ).hexdigest()
 
 
 def _payload_checksum(payload: dict[str, Any]) -> str:
@@ -304,7 +640,7 @@ def _bounded_error_message(value: BaseException | str) -> str:
     return text[:MAX_ERROR_MESSAGE_CHARS] + " [truncated]"
 
 
-class TopicCaseService:
+class TopicCaseService(CurrentReportReader):
     """Owns topic-oriented case creation, orchestration, and review."""
 
     def __init__(self, config: dict[str, Any], output_root: Path = Path("./output")):
@@ -689,15 +1025,29 @@ class TopicCaseService:
         automation_mode: str = "exceptions_only",
         case_id: str | None = None,
         trigger: InvestigationRunTrigger | None = None,
+        investigation_run_id: str | None = None,
+        rerun_intent: str | None = None,
+        declared_start_stage: CaseStageName | None = None,
+        source_run_id: str | None = None,
+        source_checkpoint: dict[str, Any] | None = None,
+        article_scope: dict[str, Any] | None = None,
     ) -> TopicCase:
+        if rerun_intent is not None and rerun_intent not in RERUN_INTENTS:
+            raise ValueError(
+                f"Unsupported rerun intent: {rerun_intent!r}; expected one of "
+                f"{sorted(RERUN_INTENTS)}"
+            )
         effective_trigger = trigger or (
             InvestigationRunTrigger.MONITOR
             if monitor_mode
             else InvestigationRunTrigger.INITIAL
         )
         owner_token = new_writer_token()
-        investigation_run_id = str(uuid.uuid4())
+        # A caller may name the invocation (the monitor cycle does, so it can
+        # read exactly this run's terminal status instead of guessing by query).
+        investigation_run_id = investigation_run_id or str(uuid.uuid4())
         run_started_at = _utcnow()
+        effective_declared_stage = declared_start_stage or start_stage
         parameters = {
             "query": query,
             "conflict": conflict,
@@ -711,6 +1061,20 @@ class TopicCaseService:
             "automationMode": automation_mode,
             "resumeExistingCase": case_id is not None,
             "trigger": effective_trigger.value,
+            # A05: keep the requested and effective stage distinct, and record the
+            # intent/source/scope this invocation reuses. These are additive keys
+            # inside the existing grouped-run parameter snapshot.
+            "rerunIntent": rerun_intent,
+            "requestedStartStage": effective_declared_stage.value,
+            "effectiveStartStage": start_stage.value,
+            "sourceRunId": source_run_id,
+            "sourceCheckpoint": source_checkpoint,
+            "articleScope": article_scope,
+            "scopeCount": (
+                article_scope.get("selectedCount")
+                if isinstance(article_scope, dict)
+                else None
+            ),
         }
 
         session = get_database().get_session_sync()
@@ -787,6 +1151,11 @@ class TopicCaseService:
                 owner_token=owner_token,
                 investigation_run_id=investigation_run_id,
                 predecessor_run_id=predecessor_run_id,
+                rerun_intent=rerun_intent,
+                declared_start_stage=effective_declared_stage,
+                source_run_id=source_run_id,
+                source_checkpoint=source_checkpoint,
+                article_scope=article_scope,
             )
             if start_stage != CaseStageName.BOOTSTRAP:
                 self._hydrate_context_from_case(context)
@@ -908,7 +1277,40 @@ class TopicCaseService:
         *,
         start_stage: CaseStageName | None = None,
         output_dir: Path | None = None,
+        intent: str | None = None,
+        max_articles: int | None = None,
+        relevance_threshold: float | None = None,
+        source_run_id: str | None = None,
     ) -> TopicCase:
+        """Resume, replay, or recompute an existing case.
+
+        ``intent`` defaults to ``resume`` when no stage is given (the audited
+        service default) and to ``recompute`` when an explicit ``start_stage`` is
+        given, so ``case rerun --from retrieve`` keeps its existing meaning.
+        """
+        if intent is not None and intent not in RERUN_INTENTS:
+            raise ValueError(
+                f"Unsupported rerun intent: {intent!r}; expected one of "
+                f"{sorted(RERUN_INTENTS)}"
+            )
+        effective_intent = intent or (
+            RERUN_INTENT_RESUME if start_stage is None else RERUN_INTENT_RECOMPUTE
+        )
+        if effective_intent == RERUN_INTENT_RESUME and start_stage is not None:
+            raise ValueError(
+                "A resume chooses its stage from the preceding invocation; do not "
+                "pass an explicit start stage."
+            )
+        if effective_intent == RERUN_INTENT_REPLAY and start_stage is None:
+            raise ValueError(
+                "A replay requires an explicit start stage (use --from STAGE)."
+            )
+        if start_stage is not None and start_stage not in STAGE_ORDER:
+            raise ValueError(
+                f"Unsupported rerun stage: {start_stage.value}; expected one of "
+                f"{[stage.value for stage in STAGE_ORDER]}"
+            )
+
         session = get_database().get_session_sync()
         try:
             case = session.query(TopicCase).filter(TopicCase.id == case_id).first()
@@ -917,12 +1319,174 @@ class TopicCaseService:
             query = case.query
             conflict = case.conflict
             importance = case.importance
-            monitor_mode = case.status == CaseStatus.MONITORING
-            automation_mode = (
+            case_monitor_mode = case.status == CaseStatus.MONITORING
+            case_automation_mode = (
                 case.routing_mode
                 or (case.metadata_json or {}).get("bootstrap", {}).get("automation_mode")
             )
-            next_stage = start_stage or self._next_stage_for_case(case)
+            latest = (
+                session.execute(
+                    select(InvestigationRun)
+                    .where(InvestigationRun.case_id == case_id)
+                    .order_by(InvestigationRun.sequence.desc())
+                )
+                .scalars()
+                .first()
+            )
+            if latest is not None and latest.status == InvestigationRunStatus.RUNNING:
+                raise ValueError(
+                    f"The latest invocation {latest.id} is still running; wait for it "
+                    "or interrupt it with `case interrupt` before rerunning."
+                )
+
+            if source_run_id is not None:
+                if effective_intent != RERUN_INTENT_REPLAY:
+                    raise ValueError(
+                        "An explicit source run is only valid for a replay."
+                    )
+                source_run = session.get(InvestigationRun, source_run_id)
+                if source_run is None:
+                    raise ValueError(f"Investigation run {source_run_id} not found")
+                if source_run.case_id != case_id:
+                    raise ValueError(
+                        f"Investigation run {source_run_id} belongs to case "
+                        f"{source_run.case_id}, not {case_id}"
+                    )
+            else:
+                source_run = latest
+
+            if effective_intent == RERUN_INTENT_RESUME:
+                if latest is None:
+                    raise ValueError(
+                        "No preceding invocation exists to resume; choose an "
+                        "explicit stage with `--from STAGE` (recompute) or "
+                        "`--replay --from STAGE`."
+                    )
+                if latest.status == InvestigationRunStatus.SUCCEEDED:
+                    raise ValueError(
+                        f"The latest invocation {latest.id} succeeded, so there is "
+                        "no failed or paused stage to resume. Choose explicitly: "
+                        "`--replay --from STAGE` to reuse recorded inputs, or "
+                        "`--from STAGE` to recompute a fresh scope."
+                    )
+                if latest.status == InvestigationRunStatus.PAUSED:
+                    gate_stage = self._paused_gate_stage(latest, case)
+                    if gate_stage is None:
+                        raise ValueError(
+                            f"Paused invocation {latest.id} has no recorded gate stage."
+                        )
+                    self._assert_pause_gate_satisfied(case)
+                    effective_start = self._stage_after(gate_stage)
+                    if effective_start is None:
+                        raise ValueError(
+                            f"The manual gate after {gate_stage.value} has no later "
+                            "stage to resume."
+                        )
+                    checkpoint_stage = gate_stage
+                else:
+                    effective_start = self._resume_stage_for_run(session, latest)
+                    if effective_start is None:
+                        raise ValueError(
+                            f"Invocation {latest.id} records no resumable stage."
+                        )
+                    checkpoint_stage = INPUT_CHECKPOINT_STAGE.get(effective_start)
+                declared_start = effective_start
+            elif effective_intent == RERUN_INTENT_REPLAY:
+                if start_stage is None:  # pragma: no cover - guarded above
+                    raise ValueError("A replay requires an explicit start stage.")
+                effective_start = start_stage
+                declared_start = start_stage
+                checkpoint_stage = INPUT_CHECKPOINT_STAGE.get(effective_start)
+            else:
+                effective_start = self._recompute_effective_stage(start_stage)
+                declared_start = start_stage or effective_start
+                checkpoint_stage = INPUT_CHECKPOINT_STAGE.get(effective_start)
+                source_run = None
+
+            if effective_start is None:
+                raise ValueError("The rerun did not resolve an effective stage.")
+            if declared_start is None:
+                declared_start = effective_start
+
+            source_parameters = dict(source_run.parameter_snapshot or {}) if source_run else {}
+            if (
+                effective_intent in (RERUN_INTENT_RESUME, RERUN_INTENT_REPLAY)
+                and source_run is not None
+            ):
+                run_max_articles = int(source_parameters.get("maxArticles", 50))
+                run_relevance_threshold = float(
+                    source_parameters.get("relevanceThreshold", 0.3)
+                )
+                run_confirmed_parties = source_parameters.get("confirmedParties")
+                if run_confirmed_parties is None:
+                    run_confirmed_parties = (
+                        (case.metadata_json or {})
+                        .get("bootstrap", {})
+                        .get("confirmed_parties")
+                    )
+                run_manual_links = source_parameters.get("manualLinks")
+                if run_manual_links is None:
+                    run_manual_links = (
+                        (case.metadata_json or {})
+                        .get("bootstrap", {})
+                        .get("manual_links")
+                    )
+                run_monitor_mode = bool(source_parameters.get("monitorMode", False))
+                run_automation_mode = (
+                    source_parameters.get("automationMode") or case_automation_mode
+                )
+            else:
+                run_max_articles = max_articles if max_articles is not None else 50
+                run_relevance_threshold = (
+                    relevance_threshold if relevance_threshold is not None else 0.3
+                )
+                run_confirmed_parties = None
+                run_manual_links = None
+                run_monitor_mode = case_monitor_mode
+                run_automation_mode = case_automation_mode
+
+            article_scope = None
+            scope_checkpoint = None
+            if effective_start == CaseStageName.INVESTIGATE and effective_intent in (
+                RERUN_INTENT_RESUME,
+                RERUN_INTENT_REPLAY,
+            ):
+                resolved = self._resolve_article_scope(
+                    session, case_id=case_id, source_run=source_run
+                )
+                if resolved is None:
+                    raise ValueError(
+                        "No committed TRIAGE checkpoint is available for this case; "
+                        "the INVESTIGATE article selection cannot be proven. "
+                        "Recompute from TRIAGE or RETRIEVE instead."
+                    )
+                scope = resolved["scope"]
+                if scope["missingArticleIds"]:
+                    raise ValueError(
+                        "The recorded article selection no longer resolves to "
+                        "case-owned articles (missing ids: "
+                        f"{', '.join(scope['missingArticleIds'])}). Recompute from "
+                        "TRIAGE or RETRIEVE instead of replaying it."
+                    )
+                if (
+                    effective_intent == RERUN_INTENT_RESUME
+                    and not scope["exactContent"]
+                ):
+                    raise ValueError(
+                        "The recorded article body no longer matches the checkpoint "
+                        "(or its exact content cannot be proven), so the resume input "
+                        "is not reproducible. Use `--replay --from INVESTIGATE` to "
+                        "record the planned ids, or recompute from TRIAGE."
+                    )
+                article_scope = scope
+                scope_checkpoint = resolved["checkpoint"]
+
+            source_checkpoint = scope_checkpoint
+            if source_checkpoint is None and source_run is not None and checkpoint_stage:
+                source_checkpoint = {
+                    "runId": source_run.id,
+                    "stage": checkpoint_stage.value,
+                }
         finally:
             session.close()
 
@@ -930,13 +1494,407 @@ class TopicCaseService:
             query=query,
             output_dir=output_dir,
             conflict=conflict,
+            confirmed_parties=run_confirmed_parties,
+            manual_links=run_manual_links,
+            max_articles=run_max_articles,
+            relevance_threshold=run_relevance_threshold,
             importance=importance,
-            start_stage=next_stage,
+            start_stage=effective_start,
             case_id=case_id,
-            automation_mode=automation_mode,
-            monitor_mode=monitor_mode,
+            automation_mode=run_automation_mode,
+            monitor_mode=run_monitor_mode,
             trigger=InvestigationRunTrigger.RERUN,
+            rerun_intent=effective_intent,
+            declared_start_stage=declared_start,
+            source_run_id=source_run.id if source_run is not None else None,
+            source_checkpoint=source_checkpoint,
+            article_scope=article_scope,
         )
+
+    def _stage_after(self, stage: CaseStageName) -> CaseStageName | None:
+        index = STAGE_ORDER.index(stage)
+        if index + 1 >= len(STAGE_ORDER):
+            return None
+        return STAGE_ORDER[index + 1]
+
+    def _recompute_effective_stage(
+        self, requested: CaseStageName | None
+    ) -> CaseStageName:
+        """Earliest stage a fresh-scope invocation must actually run.
+
+        ``INVESTIGATE`` consumes the in-memory TRIAGE selection, so starting it
+        downstream of TRIAGE would either read every stored article or silently
+        reuse a stale selection. Recompute therefore extends back to TRIAGE and
+        records both the requested and effective stage.
+        """
+        if requested is None:
+            return CaseStageName.RETRIEVE
+        if requested == CaseStageName.INVESTIGATE:
+            return CaseStageName.TRIAGE
+        return requested
+
+    def _paused_gate_stage(
+        self, run: InvestigationRun, case: TopicCase
+    ) -> CaseStageName | None:
+        gate = (run.coverage_details or {}).get("pausedAfterStage")
+        if not gate:
+            gate = ((case.metadata_json or {}).get("manual_gate") or {}).get("stage")
+        if not gate:
+            return None
+        try:
+            return CaseStageName[str(gate)]
+        except KeyError:
+            return None
+
+    def _assert_pause_gate_satisfied(self, case: TopicCase) -> None:
+        """Refuse to bypass a manual gate whose condition is still open.
+
+        A policy ``blocked`` gate is a per-stage operator checkpoint, so the
+        explicit resume command is the decision. A gate raised because open
+        exceptions remain is not satisfied until those exceptions are resolved.
+        """
+        gate = (case.metadata_json or {}).get("manual_gate") or {}
+        reason = gate.get("reason")
+        if reason is None:
+            mode = _normalize_automation_mode(gate.get("automation_mode"))
+            reason = "blocked_mode" if mode == "blocked" else "open_exceptions"
+        if reason == "blocked_mode":
+            return
+        open_items = self._get_open_exceptions(case.metadata_json or {})
+        if not open_items:
+            return
+        ids = ", ".join(sorted(str(item.get("id", "?")) for item in open_items))
+        raise ValueError(
+            "Cannot resume past the manual gate while open exception(s) remain: "
+            f"{ids}. Resolve each one with `case exception {case.id} "
+            "<exception-id> --action resolve` (or complete the review decision), "
+            "then resume again."
+        )
+
+    def _resume_stage_for_run(
+        self, session, run: InvestigationRun
+    ) -> CaseStageName | None:
+        """First failed/interrupted/missing stage of the preceding invocation."""
+        requested = self._requested_stages(run.requested_start_stage)
+        if not requested:
+            return None
+        stage_runs = (
+            session.execute(
+                select(CaseStageRun)
+                .where(CaseStageRun.investigation_run_id == run.id)
+                .order_by(CaseStageRun.started_at)
+            )
+            .scalars()
+            .all()
+        )
+        by_stage: dict[CaseStageName, list[CaseStageRun]] = {}
+        for stage_run in stage_runs:
+            by_stage.setdefault(stage_run.stage_name, []).append(stage_run)
+        for stage in requested:
+            attempts = by_stage.get(stage, [])
+            if any(attempt.status == StageStatus.FAILED for attempt in attempts):
+                return stage
+            if any(attempt.status == StageStatus.RUNNING for attempt in attempts):
+                return stage
+            if not any(attempt.status == StageStatus.COMPLETED for attempt in attempts):
+                return stage
+        # Every requested stage completed but the invocation still failed (for
+        # example during finalization): retrying the last stage is the closest
+        # honest resume point.
+        return requested[-1]
+
+    def _find_triage_checkpoint(
+        self,
+        session,
+        case_id: str,
+        source_run: InvestigationRun | None,
+        *,
+        allow_case_fallback: bool,
+    ) -> tuple[InvestigationRun | None, CaseStageRun | None]:
+        cursor = source_run
+        seen: set[str] = set()
+        while cursor is not None and cursor.id not in seen:
+            seen.add(cursor.id)
+            stage_run = (
+                session.execute(
+                    select(CaseStageRun)
+                    .where(
+                        CaseStageRun.case_id == case_id,
+                        CaseStageRun.investigation_run_id == cursor.id,
+                        CaseStageRun.stage_name == CaseStageName.TRIAGE,
+                        CaseStageRun.status == StageStatus.COMPLETED,
+                    )
+                    .order_by(CaseStageRun.started_at.desc())
+                )
+                .scalars()
+                .first()
+            )
+            if stage_run is not None:
+                return cursor, stage_run
+            if not cursor.predecessor_run_id:
+                break
+            cursor = session.get(InvestigationRun, cursor.predecessor_run_id)
+        if not allow_case_fallback:
+            return None, None
+        stage_run = (
+            session.execute(
+                select(CaseStageRun)
+                .where(
+                    CaseStageRun.case_id == case_id,
+                    CaseStageRun.stage_name == CaseStageName.TRIAGE,
+                    CaseStageRun.status == StageStatus.COMPLETED,
+                )
+                .order_by(CaseStageRun.started_at.desc())
+            )
+            .scalars()
+            .first()
+        )
+        if stage_run is None:
+            return None, None
+        return session.get(InvestigationRun, stage_run.investigation_run_id), stage_run
+
+    def _triage_selection(
+        self, session, stage_run: CaseStageRun
+    ) -> tuple[list[str], list[dict[str, Any]]] | None:
+        """Ordered selected ids and body digests recorded by a TRIAGE attempt.
+
+        ``None`` means no checkpoint was recorded. An empty list is a legitimate
+        recorded selection and is never treated as missing.
+        """
+        payload: dict[str, Any] | None = None
+        artifact = (
+            session.execute(
+                select(CaseArtifact)
+                .where(
+                    CaseArtifact.stage_run_id == stage_run.id,
+                    CaseArtifact.artifact_type == "triage_result",
+                )
+                .order_by(CaseArtifact.created_at.desc(), CaseArtifact.id.desc())
+            )
+            .scalars()
+            .first()
+        )
+        if artifact is not None and isinstance(artifact.payload_json, dict):
+            payload = artifact.payload_json
+        if payload is None or "selected_article_ids" not in payload:
+            metrics = (
+                stage_run.metrics_json
+                if isinstance(stage_run.metrics_json, dict)
+                else None
+            )
+            payload = metrics
+        if payload is None or "selected_article_ids" not in payload:
+            return None
+        selected_ids = [str(item) for item in (payload.get("selected_article_ids") or [])]
+        # Ordered and deduplicated: a recorded id list is a scope, not a multiset.
+        selected_ids = list(dict.fromkeys(selected_ids))
+        entries = [
+            dict(item)
+            for item in (payload.get("selected_articles") or [])
+            if isinstance(item, dict)
+        ]
+        return selected_ids, entries
+
+    def _retrieval_digests_before(
+        self, session, *, case_id: str, before: Any, urls: set[str]
+    ) -> dict[str, str]:
+        """Body digests recorded by retrieval artifacts committed before a stage."""
+        if not urls:
+            return {}
+        artifacts = (
+            session.execute(
+                select(CaseArtifact)
+                .join(CaseStageRun, CaseArtifact.stage_run_id == CaseStageRun.id)
+                .where(
+                    CaseArtifact.case_id == case_id,
+                    CaseArtifact.artifact_type == "retrieval_result",
+                    CaseStageRun.started_at <= before,
+                )
+                .order_by(CaseArtifact.created_at.desc(), CaseArtifact.id.desc())
+            )
+            .scalars()
+            .all()
+        )
+        found: dict[str, str] = {}
+        pending = set(urls)
+        for artifact in artifacts:
+            payload = artifact.payload_json if isinstance(artifact.payload_json, dict) else {}
+            for article in payload.get("articles") or []:
+                if not isinstance(article, dict):
+                    continue
+                url = article.get("url")
+                if url in pending:
+                    digest = _article_payload_digest(article)
+                    if digest is not None:
+                        found[url] = digest
+                        pending.discard(url)
+            if not pending:
+                break
+        return found
+
+    def _build_article_scope(
+        self,
+        session,
+        *,
+        case_id: str,
+        triage_stage: CaseStageRun,
+        selected_ids: list[str],
+        selected_entries: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        articles: dict[str, CaseArticle] = {}
+        if selected_ids:
+            rows = (
+                session.execute(
+                    select(CaseArticle).where(
+                        CaseArticle.case_id == case_id,
+                        CaseArticle.id.in_(selected_ids),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            articles = {row.id: row for row in rows}
+
+        missing = [article_id for article_id in selected_ids if article_id not in articles]
+        recorded: dict[str, str] = {}
+        for entry in selected_entries:
+            entry_id = entry.get("id")
+            digest = entry.get("contentSha256") or entry.get("content_sha256")
+            if entry_id and digest:
+                recorded[str(entry_id)] = str(digest)
+
+        unresolved_urls = {
+            article.url: article_id
+            for article_id, article in articles.items()
+            if article_id not in recorded
+        }
+        if unresolved_urls:
+            retrieval = self._retrieval_digests_before(
+                session,
+                case_id=case_id,
+                before=triage_stage.started_at,
+                urls=set(unresolved_urls),
+            )
+            for url, article_id in unresolved_urls.items():
+                if url in retrieval:
+                    recorded[article_id] = retrieval[url]
+
+        mismatched: list[str] = []
+        unknown: list[str] = []
+        for article_id in selected_ids:
+            if article_id not in articles:
+                continue
+            current = _article_content_digest(articles[article_id])
+            expected = recorded.get(article_id)
+            if expected is None or current is None:
+                unknown.append(article_id)
+            elif expected != current:
+                mismatched.append(article_id)
+
+        latest_retrieve = (
+            session.execute(
+                select(CaseStageRun)
+                .where(
+                    CaseStageRun.case_id == case_id,
+                    CaseStageRun.stage_name == CaseStageName.RETRIEVE,
+                    CaseStageRun.status == StageStatus.COMPLETED,
+                )
+                .order_by(CaseStageRun.started_at.desc())
+            )
+            .scalars()
+            .first()
+        )
+        stale = (
+            latest_retrieve is not None
+            and latest_retrieve.started_at > triage_stage.started_at
+        )
+
+        return {
+            "available": True,
+            "selectedArticleIds": selected_ids,
+            "selectedCount": len(selected_ids),
+            "plannedArticleIds": selected_ids,
+            "selectedArticles": [
+                {
+                    "id": article_id,
+                    "url": articles[article_id].url if article_id in articles else None,
+                    "contentSha256": (
+                        _article_content_digest(articles[article_id])
+                        if article_id in articles
+                        else None
+                    ),
+                }
+                for article_id in selected_ids
+            ],
+            "missingArticleIds": missing,
+            "mismatchedArticleIds": mismatched,
+            "unknownContentArticleIds": unknown,
+            "exactContent": not missing and not mismatched and not unknown,
+            "stale": stale,
+            "sourceRunId": triage_stage.investigation_run_id,
+            "sourceStageRunId": triage_stage.id,
+        }
+
+    def _resolve_article_scope(
+        self,
+        session,
+        *,
+        case_id: str,
+        source_run: InvestigationRun | None,
+    ) -> dict[str, Any] | None:
+        triage_run, triage_stage = self._find_triage_checkpoint(
+            session,
+            case_id,
+            source_run,
+            allow_case_fallback=source_run is None,
+        )
+        if triage_stage is None:
+            return None
+        selection = self._triage_selection(session, triage_stage)
+        if selection is None:
+            return None
+        selected_ids, selected_entries = selection
+        scope = self._build_article_scope(
+            session,
+            case_id=case_id,
+            triage_stage=triage_stage,
+            selected_ids=selected_ids,
+            selected_entries=selected_entries,
+        )
+        return {
+            "checkpoint": {
+                "runId": (
+                    triage_run.id if triage_run is not None else triage_stage.investigation_run_id
+                ),
+                "stage": CaseStageName.TRIAGE.value,
+                "stageRunId": triage_stage.id,
+                "recordedSelectedCount": len(selected_ids),
+            },
+            "scope": scope,
+        }
+
+    def _resolve_latest_article_scope(self, case_id: str) -> dict[str, Any] | None:
+        """Latest committed TRIAGE selection for a direct INVESTIGATE call."""
+        session = get_database().get_session_sync()
+        try:
+            triage_run, triage_stage = self._find_triage_checkpoint(
+                session, case_id, None, allow_case_fallback=True
+            )
+            if triage_stage is None:
+                return None
+            selection = self._triage_selection(session, triage_stage)
+            if selection is None:
+                return None
+            selected_ids, selected_entries = selection
+            return self._build_article_scope(
+                session,
+                case_id=case_id,
+                triage_stage=triage_stage,
+                selected_ids=selected_ids,
+                selected_entries=selected_entries,
+            )
+        finally:
+            session.close()
 
     def get_investigation_runs(
         self, case_id: str, *, limit: int = 25, offset: int = 0
@@ -976,6 +1934,15 @@ class TopicCaseService:
             )
         finally:
             session.close()
+
+    def _report_provenance(self, session, case: TopicCase) -> dict[str, Any]:
+        """Recorded provenance of the report the case currently points at.
+
+        Thin delegate to the one shared derivation in
+        :mod:`src.cases.artifact_reader`, so the case reader and the narrow
+        current-report reader can never disagree about provenance.
+        """
+        return read_report_provenance(session, case)
 
     def get_snapshot_summary(
         self, case_id: str, snapshot_id: str
@@ -1250,23 +2217,160 @@ class TopicCaseService:
         *,
         output_root: Path | None = None,
     ) -> list[TopicCase]:
-        completed_cases: list[TopicCase] = []
-        for topic in topics:
-            case = await self.run_case(
-                query=topic.get("query", ""),
-                conflict=topic.get("conflict"),
-                confirmed_parties=topic.get("confirmed_parties"),
-                manual_links=topic.get("manual_links"),
-                max_articles=topic.get("max_articles", 20),
-                relevance_threshold=topic.get("relevance_threshold", 0.3),
-                importance=topic.get("importance"),
-                output_dir=output_root or self.output_root,
-                monitor_mode=True,
-                automation_mode=topic.get("automation_mode", "exceptions_only"),
-                trigger=InvestigationRunTrigger.MONITOR,
+        """Compatibility wrapper: the cases that completed a monitor cycle.
+
+        Failures are isolated per topic by :meth:`run_monitor_cycle_report`; the
+        legacy list shape cannot express them, so callers that need an outcome
+        (the CLI does) must use the report instead.
+        """
+        report = await self.run_monitor_cycle_report(
+            topics, output_root=output_root
+        )
+        return [outcome.case for outcome in report.outcomes if outcome.case is not None]
+
+    async def run_monitor_cycle_report(
+        self,
+        topics: list[dict[str, Any]],
+        *,
+        output_root: Path | None = None,
+    ) -> MonitorCycleReport:
+        """Run one monitor cycle and classify every configured topic.
+
+        Each topic is classified only from the grouped investigation run of this
+        invocation, whose ID is generated here and passed into :meth:`run_case`.
+        A run row that never committed, a dispatch exception and a still
+        ``running`` row are failures: nothing here infers success from the case
+        status or from an earlier run found by query.
+
+        An explicit interruption (persisted ``interrupted`` status or a
+        ``CaseWriterConflict`` raised by an interrupt writer) stops the cycle so
+        later topics are never started; an ordinary per-topic failure does not.
+        Process cancellation and keyboard interrupts are never caught here.
+        """
+        outcomes: list[MonitorTopicOutcome] = []
+        for index, topic in enumerate(topics):
+            query = topic.get("query", "")
+            run_id = str(uuid.uuid4())
+            try:
+                case = await self.run_case(
+                    query=query,
+                    conflict=topic.get("conflict"),
+                    confirmed_parties=topic.get("confirmed_parties"),
+                    manual_links=topic.get("manual_links"),
+                    max_articles=topic.get("max_articles", 20),
+                    relevance_threshold=topic.get("relevance_threshold", 0.3),
+                    importance=topic.get("importance"),
+                    output_dir=output_root or self.output_root,
+                    monitor_mode=True,
+                    automation_mode=topic.get("automation_mode", "exceptions_only"),
+                    trigger=InvestigationRunTrigger.MONITOR,
+                    investigation_run_id=run_id,
+                )
+            except concurrent.futures.CancelledError:
+                raise
+            except CaseWriterConflict as exc:
+                # An explicit interrupt writer owns the terminal run state: this
+                # is an interruption, not an ordinary topic failure.
+                run_status, case_id, _ = self._read_run_outcome(run_id)
+                outcomes.append(
+                    MonitorTopicOutcome(
+                        index=index,
+                        query=query,
+                        outcome=MONITOR_OUTCOME_INTERRUPTED,
+                        case_id=case_id,
+                        run_id=run_id if run_status is not None else None,
+                        run_status=run_status,
+                        error=_bounded_error_message(exc),
+                    )
+                )
+                break
+            except Exception as exc:  # noqa: BLE001 - isolated at the cycle boundary
+                run_status, case_id, error_json = self._read_run_outcome(run_id)
+                failed_stage = (error_json or {}).get("stage")
+                outcomes.append(
+                    MonitorTopicOutcome(
+                        index=index,
+                        query=query,
+                        outcome=(
+                            MONITOR_OUTCOME_INTERRUPTED
+                            if run_status == InvestigationRunStatus.INTERRUPTED.value
+                            else MONITOR_OUTCOME_FAILED
+                        ),
+                        case_id=case_id,
+                        run_id=run_id if run_status is not None else None,
+                        run_status=run_status,
+                        error=_bounded_error_message(exc),
+                    )
+                )
+                if run_status == InvestigationRunStatus.INTERRUPTED.value:
+                    break
+                logger.warning(
+                    "Monitor topic %r failed (case=%s run=%s stage=%s): %s",
+                    query,
+                    case_id,
+                    run_id if run_status is not None else None,
+                    failed_stage,
+                    _bounded_error_message(exc),
+                )
+                continue
+
+            run_status, case_id, _ = self._read_run_outcome(run_id)
+            error: str | None = None
+            if run_status is None:
+                # The invocation returned but its grouped run never committed:
+                # the terminal state is unknown, which is never a success.
+                condition = MONITOR_OUTCOME_FAILED
+                error = "grouped investigation run row is missing"
+            elif run_status == InvestigationRunStatus.SUCCEEDED.value:
+                condition = MONITOR_OUTCOME_SUCCEEDED
+            elif run_status == InvestigationRunStatus.PAUSED.value:
+                condition = MONITOR_OUTCOME_PAUSED
+            elif run_status == InvestigationRunStatus.FAILED.value:
+                condition = MONITOR_OUTCOME_FAILED
+                error = "grouped investigation run failed"
+            elif run_status == InvestigationRunStatus.INTERRUPTED.value:
+                condition = MONITOR_OUTCOME_INTERRUPTED
+            else:
+                condition = MONITOR_OUTCOME_INTERRUPTED
+                error = f"grouped investigation run is still {run_status}"
+            outcomes.append(
+                MonitorTopicOutcome(
+                    index=index,
+                    query=query,
+                    outcome=condition,
+                    case=case,
+                    case_id=case_id or (case.id if case is not None else None),
+                    run_id=run_id if run_status is not None else None,
+                    run_status=run_status,
+                    error=error,
+                )
             )
-            completed_cases.append(case)
-        return completed_cases
+            if condition == MONITOR_OUTCOME_INTERRUPTED:
+                break
+        return MonitorCycleReport(outcomes=tuple(outcomes), requested=len(topics))
+
+    def _read_run_outcome(
+        self, run_id: str
+    ) -> tuple[str | None, str | None, dict[str, Any] | None]:
+        """Read one invocation's terminal grouped-run state by its own ID.
+
+        Returns ``(status, case_id, error)`` with ``status`` ``None`` when no row
+        committed. Never queries for a *different* run of the same case.
+        """
+        session = get_database().get_session_sync()
+        try:
+            run = session.get(InvestigationRun, run_id)
+            if run is None:
+                return None, None, None
+            status = (
+                run.status.value
+                if isinstance(run.status, InvestigationRunStatus)
+                else str(run.status).strip().lower()
+            )
+            error = dict(run.error_json or {}) or None
+            return status, run.case_id, error
+        finally:
+            session.close()
 
     async def _stage_bootstrap(
         self,
@@ -1377,6 +2481,48 @@ class TopicCaseService:
         metadata = context.case.metadata_json or {}
         context.bootstrap_result = dict(metadata.get("bootstrap") or {}) or None
         context.exception_queue = list(metadata.get("exception_queue") or [])
+        # A05: a resume/replay over a recorded TRIAGE checkpoint restores the
+        # ordered article objects. A recorded empty selection restores ``[]`` and
+        # must never be confused with "no checkpoint" (which stays ``None``).
+        scope = context.article_scope
+        if isinstance(scope, dict) and "selectedArticleIds" in scope:
+            context.selected_articles = self._load_articles_by_ids(
+                context.case.id, list(scope.get("selectedArticleIds") or [])
+            )
+
+    def _load_articles_by_ids(
+        self, case_id: str, article_ids: list[str]
+    ) -> list[CaseArticle]:
+        """Load case-owned articles in the recorded order.
+
+        A missing id means the recorded input can no longer be proven and is
+        rejected instead of silently shrinking the scope.
+        """
+        if not article_ids:
+            return []
+        session = get_database().get_session_sync()
+        try:
+            articles = (
+                session.execute(
+                    select(CaseArticle).where(
+                        CaseArticle.case_id == case_id,
+                        CaseArticle.id.in_(article_ids),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        finally:
+            session.close()
+        by_id = {article.id: article for article in articles}
+        missing = [article_id for article_id in article_ids if article_id not in by_id]
+        if missing:
+            raise ValueError(
+                "The recorded article selection is no longer available for this "
+                f"case (missing ids: {', '.join(missing)}). Recompute the scope "
+                "from TRIAGE or RETRIEVE instead of replaying it."
+            )
+        return [by_id[article_id] for article_id in article_ids]
 
     async def _process_intake_item(self, intake_id: str) -> bool:
         session = get_database().get_session_sync()
@@ -1908,12 +3054,38 @@ class TopicCaseService:
                         query.order_by(CaseArticle.relevance_score.desc()).limit(max_articles).all()
                     )
                 context.selected_articles = articles
+                selected_details = [
+                    {
+                        "id": article.id,
+                        "url": article.url,
+                        "contentSha256": _article_content_digest(article),
+                    }
+                    for article in articles
+                ]
                 summary = {
                     "selected_article_ids": [article.id for article in articles],
                     "selected_count": len(articles),
+                    "selected_articles": selected_details,
                     "new_article_count": sum(1 for article in articles if article.is_new),
                     "changed": context.changed,
                 }
+                # Record the effective selection of a recompute (or a direct run)
+                # so the run's own metadata proves what was analysed. A resume or
+                # replay keeps the scope it restored from its source checkpoint.
+                if context.article_scope is None or context.rerun_intent == RERUN_INTENT_RECOMPUTE:
+                    context.article_scope = {
+                        "selectedArticleIds": summary["selected_article_ids"],
+                        "selectedCount": summary["selected_count"],
+                        "selectedArticles": selected_details,
+                        "plannedArticleIds": summary["selected_article_ids"],
+                        "mismatchedArticleIds": [],
+                        "missingArticleIds": [],
+                        "exactContent": True,
+                        "stale": False,
+                        "available": True,
+                        "source": "triage_stage",
+                        "sourceRunId": context.investigation_run_id,
+                    }
                 return summary
             finally:
                 session.close()
@@ -1930,17 +3102,23 @@ class TopicCaseService:
 
     async def _stage_investigate(self, context: CaseRunContext) -> None:
         async def runner() -> dict[str, Any]:
-            session = get_database().get_session_sync()
-            try:
-                if context.selected_articles is None:
-                    context.selected_articles = (
-                        session.query(CaseArticle)
-                        .filter(CaseArticle.case_id == context.case.id)
-                        .order_by(CaseArticle.relevance_score.desc())
-                        .all()
+            if context.selected_articles is None:
+                # A05: never fall back to every stored article. An investigation
+                # must consume a committed TRIAGE selection (including a recorded
+                # empty one). Direct stage calls resolve the latest committed
+                # checkpoint; if none exists the invocation is rejected instead of
+                # silently expanding the scope.
+                scope = self._resolve_latest_article_scope(context.case.id)
+                if scope is None:
+                    raise RuntimeError(
+                        "INVESTIGATE requires a committed TRIAGE article selection; "
+                        "resume or replay from a recorded checkpoint, or rerun from "
+                        "TRIAGE."
                     )
-            finally:
-                session.close()
+                context.article_scope = scope
+                context.selected_articles = self._load_articles_by_ids(
+                    context.case.id, list(scope.get("selectedArticleIds") or [])
+                )
 
             processed_events = []
             route_counts = {"baseline_only": 0, "party_investigation": 0}
@@ -1949,18 +3127,32 @@ class TopicCaseService:
                 event = await self._process_case_article(context.case, article)
                 processed_events.append(event)
                 route_counts[event["workflow_route"]] += 1
-                if not event.get("claims"):
+                # A06: a validated empty extraction is a real result, not a parse
+                # failure. Only an extraction that could not produce a usable
+                # result (fallback/unavailable) is recorded as one.
+                status, reason = _analysis_status_for_event(event)
+                if status in _ANALYSIS_UNUSABLE_STATUSES or (
+                    status == ANALYSIS_STATUS_UNKNOWN and not event.get("claims")
+                ):
                     exceptions.append(
                         self._make_exception(
                             exception_type="parse_failure",
                             stage=CaseStageName.INVESTIGATE,
-                            message=f"No claims extracted for article '{event['title']}'.",
+                            message=f"No usable analysis extracted for article '{event['title']}'.",
                             severity="medium",
-                            details={"event_id": event["id"], "article_url": event.get("source_url")},
+                            details={
+                                "event_id": event["id"],
+                                "article_url": event.get("source_url"),
+                                "analysis_status": status,
+                                "analysis_reason": reason,
+                            },
                         )
                     )
 
             context.processed_events = processed_events
+            context.analysis_observation = analysis_observation(
+                processed_events, context.article_scope, fresh=True
+            )
             context.exception_queue = self._merge_exception_lists(
                 list((context.case.metadata_json or {}).get("exception_queue", [])),
                 exceptions,
@@ -1970,6 +3162,7 @@ class TopicCaseService:
                 "event_count": len(processed_events),
                 "route_counts": route_counts,
                 "events": processed_events,
+                "analysis": context.analysis_observation,
                 "exception_queue": context.exception_queue,
             }
 
@@ -2462,6 +3655,13 @@ class TopicCaseService:
                 detail = self._build_case_detail_payload(session, case)
             finally:
                 session.close()
+            # A06: the report carries the analysis observation of the run that
+            # generated it. A report-only rerun reuses proven earlier analysis
+            # and says so; it never claims a fresh extraction it did not do.
+            context.analysis_observation = self._analysis_with_preserved_claims(
+                self._resolve_analysis_observation(context), context.case.id
+            )
+            analysis = context.analysis_observation
             metadata = {
                 "topic": detail["case"]["query"],
                 "conflict": detail["case"]["conflict"],
@@ -2475,6 +3675,7 @@ class TopicCaseService:
                 "bootstrap": (detail["case"]["metadata"] or {}).get("bootstrap", {}),
                 "exception_queue": detail["exceptions"],
                 "stage_runs": detail["stage_runs"],
+                "analysis": analysis,
             }
             results = {
                 "articles": detail["articles"],
@@ -2501,6 +3702,7 @@ class TopicCaseService:
                 "status": detail["case"]["status"],
                 "current_stage": detail["case"]["current_stage"],
                 "stage_runs": detail["stage_runs"],
+                "analysis": analysis,
             }
             context.report_bundle = {
                 "metadata": metadata,
@@ -2512,6 +3714,7 @@ class TopicCaseService:
                 "event_count": len(detail["events"]),
                 "report_ready": True,
                 "stage_runs": detail["stage_runs"],
+                "analysis": analysis,
                 "exception_queue": detail["exceptions"],
             }
 
@@ -2926,6 +4129,8 @@ class TopicCaseService:
     def _coverage_details(
         self, context: CaseRunContext, *, paused_stage: CaseStageName | None
     ) -> dict[str, Any]:
+        effective_stage = context.requested_start_stage
+        declared_stage = context.declared_start_stage or effective_stage
         return {
             "requestedStages": [
                 stage.value for stage in self._requested_stages(context.requested_start_stage)
@@ -2936,6 +4141,27 @@ class TopicCaseService:
             ),
             "trigger": context.run_trigger,
             "predecessorRunId": context.predecessor_run_id,
+            # A05 provenance: what the operator asked for, what actually ran, and
+            # which committed checkpoint supplied the reused inputs.
+            "intent": context.rerun_intent,
+            "declaredStartStage": (
+                declared_stage.value if declared_stage is not None else None
+            ),
+            "effectiveStartStage": (
+                effective_stage.value if effective_stage is not None else None
+            ),
+            "sourceRunId": context.source_run_id,
+            "sourceCheckpoint": context.source_checkpoint,
+            "articleScope": context.article_scope,
+            "scopeCount": (
+                context.article_scope.get("selectedCount")
+                if isinstance(context.article_scope, dict)
+                else None
+            ),
+            # A06: the analysis axis is independent of the acquisition axis
+            # (``retrievalCoverage``) and the execution axis (status/stage
+            # outcomes). Additive, versioned, and never a substitute for them.
+            "analysis": context.analysis_observation,
         }
 
     def _derive_run_outcome(
@@ -3048,8 +4274,13 @@ class TopicCaseService:
 
         A successful run publishes a report directory, snapshot and delta in one
         guarded transaction. Paused/failed runs finalize without a snapshot and
-        never advance the successful baseline.
+        never advance the successful baseline. A06: a non-empty requested
+        analysis scope with no usable analysis result is finalized as FAILED and
+        publishes nothing, even in autonomous mode.
         """
+        context.analysis_observation = self._analysis_with_preserved_claims(
+            self._resolve_analysis_observation(context), context.case.id
+        )
         if forced_status is not None:
             status = forced_status
             coverage = forced_coverage or InvestigationCoverage.UNKNOWN
@@ -3060,6 +4291,21 @@ class TopicCaseService:
             )
             if error is None:
                 error = derived_error
+
+        observation = context.analysis_observation
+        decision = analysis_publication_decision(observation)
+        if status == InvestigationRunStatus.SUCCEEDED and decision["withhold"]:
+            observation["withheld"] = True
+            details["analysis"] = observation
+            details["analysisPolicy"] = ANALYSIS_PUBLICATION_POLICY
+            details["failedStage"] = CaseStageName.INVESTIGATE.value
+            status = InvestigationRunStatus.FAILED
+            coverage = InvestigationCoverage.FAILED
+            error = {
+                "stage": CaseStageName.INVESTIGATE.value,
+                "message": decision["message"],
+                "reasonCode": decision["reasonCode"],
+            }
 
         if status == InvestigationRunStatus.SUCCEEDED:
             self._publish_successful_run(context, coverage=coverage, details=details)
@@ -3088,6 +4334,10 @@ class TopicCaseService:
             run.error_json = (
                 json.loads(json.dumps(error, default=str)) if error else None
             )
+            if decision["withhold"]:
+                self._record_withheld_analysis(
+                    session, context=context, observation=observation
+                )
             # Finalize only while this invocation still owns the case.
             validate_case_ownership(
                 session,
@@ -3098,6 +4348,168 @@ class TopicCaseService:
             session.commit()
         finally:
             session.close()
+
+    def _resolve_analysis_observation(
+        self, context: CaseRunContext
+    ) -> dict[str, Any]:
+        """This invocation's analysis observation, or an honest reuse/unknown.
+
+        A run that did not attempt ``INVESTIGATE`` (a report-only rerun) must not
+        claim fresh analysis. Proven earlier observation is reused and marked
+        ``fresh=false`` with its source run; without that proof the state stays
+        ``unknown`` and is still never fresh.
+        """
+        if isinstance(context.analysis_observation, dict):
+            return context.analysis_observation
+        reused = self._latest_recorded_analysis(context.case.id)
+        if reused is not None:
+            observation, source_run_id, exact_content = reused
+            copy = json.loads(json.dumps(observation, default=str))
+            copy["fresh"] = False
+            copy["reusedFromRunId"] = source_run_id
+            copy["policyVersion"] = ANALYSIS_PUBLICATION_POLICY
+            reason_codes = set(copy.get("reasonCodes") or [])
+            reason_codes.add("reused_analysis")
+            copy["reasonCodes"] = sorted(reason_codes)[:_ANALYSIS_MAX_REASON_CODES]
+            if copy.get("exactContent") is None and exact_content is not None:
+                copy["exactContent"] = exact_content
+            copy["notice"] = _analysis_notice(
+                coverage=str(copy.get("coverage")),
+                counts=copy.get("counts") or {},
+                fresh=False,
+                reused_from_run_id=source_run_id,
+            )
+            return copy
+        return analysis_observation(
+            None,
+            context.article_scope,
+            fresh=False,
+            observed=False,
+        )
+
+    def _latest_recorded_analysis(
+        self, case_id: str
+    ) -> tuple[dict[str, Any], str, bool | None] | None:
+        """The latest recorded versioned analysis observation of this case.
+
+        Only a committed ``INVESTIGATE`` stage attempt that belongs to a recorded
+        grouped run proves what was analysed; a stage call outside a run is not a
+        provenance source, and a legacy attempt without an observation is
+        unknown rather than inferred.
+        """
+        session = get_database().get_session_sync()
+        try:
+            attempts = (
+                session.execute(
+                    select(CaseStageRun)
+                    .where(
+                        CaseStageRun.case_id == case_id,
+                        CaseStageRun.stage_name == CaseStageName.INVESTIGATE,
+                        CaseStageRun.status == StageStatus.COMPLETED,
+                    )
+                    .order_by(CaseStageRun.started_at.desc())
+                )
+                .scalars()
+                .all()
+            )
+            for attempt in attempts:
+                run_id = attempt.investigation_run_id
+                if not run_id:
+                    continue
+                metrics = attempt.metrics_json or {}
+                observation = metrics.get("analysis")
+                if not isinstance(observation, dict):
+                    continue
+                if observation.get("version") != ANALYSIS_OBSERVATION_VERSION:
+                    continue
+                return observation, str(run_id), observation.get("exactContent")
+            return None
+        finally:
+            session.close()
+
+    def _analysis_with_preserved_claims(
+        self, observation: dict[str, Any], case_id: str
+    ) -> dict[str, Any]:
+        """Record how many stored claims this observation did not freshly produce.
+
+        Carried-forward claims never upgrade the analysis verdict: the count is
+        informational and is derived from the stored case total minus the fresh
+        claims this invocation proved.
+        """
+        counts = observation.get("counts") or {}
+        fresh = counts.get("freshClaimCount")
+        if not isinstance(fresh, int) or isinstance(fresh, bool):
+            fresh = 0
+        session = get_database().get_session_sync()
+        try:
+            total = len(
+                session.execute(
+                    select(Claim.id)
+                    .join(Event, Claim.event_id == Event.id)
+                    .where(Event.case_id == case_id)
+                )
+                .scalars()
+                .all()
+            )
+        finally:
+            session.close()
+        observation["preservedClaimCount"] = max(0, total - fresh)
+        return observation
+
+    def _record_withheld_analysis(
+        self,
+        session,
+        *,
+        context: CaseRunContext,
+        observation: dict[str, Any],
+    ) -> None:
+        """Keep the failed run visible and its diagnostics, promoted to high.
+
+        Nothing is published, the previous report pointer is untouched and the
+        case is marked FAILED so the operator retries explicitly
+        (``case rerun <id> --replay --from INVESTIGATE``).
+        """
+        case = session.get(TopicCase, context.case.id)
+        if case is None:
+            return
+        metadata_json = dict(case.metadata_json or {})
+        queue = [
+            self._coerce_exception(item)
+            for item in metadata_json.get("exception_queue", [])
+        ]
+        promoted = False
+        for item in queue:
+            if item.get("type") != "parse_failure":
+                continue
+            if item.get("status") != "open":
+                continue
+            item["severity"] = "high"
+            item["details"] = {
+                **(item.get("details") or {}),
+                "reason_code": "no_usable_analysis",
+            }
+            promoted = True
+        if not promoted:
+            queue.append(
+                self._make_exception(
+                    exception_type="parse_failure",
+                    stage=CaseStageName.INVESTIGATE,
+                    message=(
+                        "No usable analysis result for a non-empty requested scope."
+                    ),
+                    severity="high",
+                    details={
+                        "reason_code": "no_usable_analysis",
+                        "analysis_counts": observation.get("counts") or {},
+                    },
+                )
+            )
+        metadata_json["exception_queue"] = queue
+        case.metadata_json = metadata_json
+        case.status = CaseStatus.FAILED
+        case.updated_at = _utcnow()
+        context.case.status = CaseStatus.FAILED
+        context.case.metadata_json = metadata_json
 
     def _run_report_dir(self, context: CaseRunContext, run_id: str) -> Path:
         """Immutable run-specific report directory (sibling of legacy files)."""
@@ -3592,9 +5004,17 @@ class TopicCaseService:
                 session, case_id, owner_token, operation="pause"
             )
             metadata_json = dict(case.metadata_json or {})
+            normalized_mode = _normalize_automation_mode(automation_mode)
             metadata_json["manual_gate"] = {
                 "stage": stage_name.value,
-                "automation_mode": _normalize_automation_mode(automation_mode),
+                "automation_mode": normalized_mode,
+                # A05: distinguish a policy gate (blocked mode pauses after every
+                # stage) from an open-exception gate that must be resolved first.
+                "reason": (
+                    "blocked_mode"
+                    if normalized_mode == "blocked"
+                    else "open_exceptions"
+                ),
                 "updated_at": _utcnow().isoformat(),
             }
             case.metadata_json = metadata_json
@@ -3960,6 +5380,8 @@ class TopicCaseService:
                 "metadata": case.metadata_json or {},
                 "created_at": case.created_at.isoformat() if case.created_at else None,
                 "updated_at": case.updated_at.isoformat() if case.updated_at else None,
+                # A06: proven lineage of the current report (never a nearby run).
+                "report_provenance": self._report_provenance(session, case),
             },
             "stage_runs": [
                 {

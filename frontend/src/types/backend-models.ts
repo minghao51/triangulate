@@ -298,6 +298,67 @@ export interface RunHistoryItem {
   message: string | null;
 }
 
+export type StageLatestReason = 'missing_timestamp' | 'conflicting_tie';
+
+/**
+ * One stage's latest recorded attempt, independent of the requested page.
+ *
+ * `latestDeterminable` is false when a missing/unparseable timestamp or
+ * conflicting statuses at the newest timestamp make the last attempt
+ * unorderable; `latestReason` then says why. `attemptsTotal` is the whole-case
+ * count for that stage, never the page count.
+ */
+export interface StageAttemptSummary {
+  stage: CaseStage;
+  attemptsTotal: number;
+  latest: RunHistoryItem | null;
+  latestDeterminable: boolean;
+  latestReason: StageLatestReason | null;
+}
+
+/**
+ * Bounded pipeline-monitor projection (A07 Part A).
+ *
+ * Pointer, page and aggregates come from one read-only observation. `observedAt`
+ * is the server's observation time, never the client's fetch time. Counts and
+ * duration describe the whole case; `page` is only the requested slice.
+ */
+export interface PipelineStatus {
+  caseId: string;
+  observedAt: string;
+  pointer: {
+    currentStage: CaseStage | null;
+    status: string;
+    updatedAt: string | null;
+    generatingRunId: string | null;
+    reportPublishedAt: string | null;
+  };
+  page: {
+    items: RunHistoryItem[];
+    total: number;
+    limit: number;
+    offset: number;
+    hasMore: boolean;
+  };
+  counts: {
+    total: number;
+    success: number;
+    error: number;
+    running: number;
+    pending: number;
+    skipped: number;
+  };
+  stages: StageAttemptSummary[];
+  duration: {
+    knownCount: number;
+    totalMs: number;
+    averageMs: number | null;
+  };
+  observed: {
+    latestStartedAt: string | null;
+  };
+}
+
 // ---------------------------------------------------------------------------
 // R04 grouped investigation runs and typed changes
 // ---------------------------------------------------------------------------
@@ -481,11 +542,48 @@ export interface SnapshotComparison {
   hasMore: boolean;
 }
 
+/**
+ * A06 versioned analysis observation.
+ *
+ * `coverage` is the analysis axis, separate from retrieval coverage and from the
+ * grouped run's status. `fresh` is a tri-state: true only when this run
+ * re-extracted the articles, false when it reused proven earlier analysis (or
+ * none could be proven), null when the extraction outcome is unclassifiable.
+ */
+export type AnalysisCoverage = 'complete' | 'partial' | 'none' | 'unknown';
+
+export interface AnalysisObservation {
+  version: string | null;
+  policyVersion: string | null;
+  observed: boolean | null;
+  coverage: AnalysisCoverage | string | null;
+  counts: Record<string, number | null>;
+  reasonCodes: string[];
+  articles: Array<Record<string, unknown>>;
+  preservedClaimCount: number | null;
+  fresh: boolean | null;
+  reusedFromRunId: string | null;
+  exactContent: boolean | null;
+  notice: string | null;
+  withheld: boolean | null;
+}
+
+/**
+ * The current stored report plus its recorded provenance.
+ *
+ * `generatingRunId`/`publishedAt` identify the grouped run that published the
+ * artifact the case points at, and when it was published. Both are null for a
+ * legacy path-only report: the generating identity is unknown, never inferred
+ * from a nearby run or from the client's fetch time.
+ */
 export interface ReportData {
   status: 'generated' | 'pending';
   markdownPath: string | null;
   markdownContent: string | null;
   manifestPath: string | null;
+  generatingRunId: string | null;
+  publishedAt: string | null;
+  analysis: AnalysisObservation | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -526,6 +624,8 @@ export interface ArtifactDescriptor {
   downloadUrl: string;
   recordedChecksum: string | null;
   checksumKind: ArtifactChecksumKind;
+  /** Recorded publication time of this artifact row; never a fetch time. */
+  publishedAt: string | null;
 }
 
 export interface OsintArtifact {

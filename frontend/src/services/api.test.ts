@@ -619,6 +619,7 @@ describe('run artifact readers (F19/X02)', () => {
     downloadUrl: '/api/cases/case-1/investigation-runs/run-2/artifacts/artifact-md',
     recordedChecksum: null,
     checksumKind: 'unknown',
+    publishedAt: '2026-03-19T09:30:00Z',
   } as const;
 
   it('GETs the descriptor list for one case and run with encoded identifiers', async () => {
@@ -725,5 +726,55 @@ describe('run artifact readers (F19/X02)', () => {
       'report_json',
       'execution_manifest',
     ]);
+  });
+});
+
+// A07: one bounded pipeline-status read with explicit page dimensions.
+describe('pipeline status reader (A07)', () => {
+  const payload = {
+    caseId: 'case-1',
+    observedAt: '2026-03-19T10:00:00Z',
+    pointer: {
+      currentStage: 'REPORT',
+      status: 'REVIEW_READY',
+      updatedAt: null,
+      generatingRunId: null,
+      reportPublishedAt: null,
+    },
+    page: { items: [], total: 0, limit: 25, offset: 0, hasMore: false },
+    counts: { total: 0, success: 0, error: 0, running: 0, pending: 0, skipped: 0 },
+    stages: [],
+    duration: { knownCount: 0, totalMs: 0, averageMs: null },
+    observed: { latestStartedAt: null },
+  };
+
+  it('GETs the explicit limit/offset projection and encodes the case id', async () => {
+    apiMode();
+    const fetchMock = installFetch();
+    fetchMock.mockResolvedValue(okResponse(payload));
+    const api = await loadApi();
+
+    const status = await api.getPipelineStatus('case/1', { limit: 25, offset: 50 });
+
+    expect(status).toEqual(payload);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    const parsed = new URL(String(url));
+    expect(parsed.pathname).toBe('/api/cases/case%2F1/pipeline-status');
+    expect(parsed.searchParams.get('limit')).toBe('25');
+    expect(parsed.searchParams.get('offset')).toBe('50');
+    expect(init?.method).toBeUndefined();
+  });
+
+  it('never forwards a snapshot selector on the current pipeline reader', async () => {
+    apiMode();
+    const fetchMock = installFetch();
+    fetchMock.mockResolvedValue(okResponse(payload));
+    const api = await loadApi();
+
+    await api.getPipelineStatus('case-1', { limit: 10 });
+
+    const [url] = fetchMock.mock.calls[0];
+    expect(String(url)).not.toContain('snapshot');
   });
 });

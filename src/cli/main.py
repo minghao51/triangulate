@@ -129,9 +129,15 @@ def query(
 
 
 @app.command()
-def run_pipeline() -> None:
+def run_pipeline(
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit a machine-readable outcome summary on stdout",
+    ),
+) -> None:
     """Run the configured topic case pipeline once."""
-    cmd_run_pipeline()
+    cmd_run_pipeline(json_output=json_output)
 
 
 @app.command()
@@ -285,15 +291,38 @@ def case_review(
 @case_app.command("rerun")
 def case_rerun(
     case_id: str = typer.Argument(..., help="Case ID"),
-    from_stage: str = typer.Option(
-        "retrieve", "--from", help="Stage to rerun from"
+    from_stage: str | None = typer.Option(
+        None,
+        "--from",
+        help=(
+            "Stage to rerun/replay from; recompute defaults to retrieve"
+        ),
+    ),
+    resume: bool = typer.Option(
+        False,
+        "--resume",
+        help=(
+            "Resume at the failed/interrupted stage, or after a satisfied "
+            "manual gate"
+        ),
+    ),
+    replay: bool = typer.Option(
+        False,
+        "--replay",
+        help="Replay an explicit --from stage using its recorded inputs",
     ),
     output: Path = typer.Option(
         Path("./output"), "--output", "-o", help="Output directory root"
     ),
 ) -> None:
-    """Rerun a case from a specific stage."""
-    cmd_rerun_case(case_id=case_id, from_stage=from_stage, output=output)
+    """Resume, replay, or recompute a case from a specific stage."""
+    cmd_rerun_case(
+        case_id=case_id,
+        from_stage=from_stage,
+        resume=resume,
+        replay=replay,
+        output=output,
+    )
 
 
 @case_app.command("owner")

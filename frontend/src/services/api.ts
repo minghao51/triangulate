@@ -14,6 +14,7 @@ import type {
   Exception,
   MonitoringSummary,
   Party,
+  PipelineStatus,
   ReportData,
   ReviewActivity,
   ReviewAnnotation,
@@ -356,6 +357,18 @@ function runQueryString(query: RunQuery = {}): string {
   const rendered = params.toString();
   return rendered ? `?${rendered}` : '';
 }
+
+/**
+ * Bounded pipeline-monitor projection: pointer, one page of recorded stage
+ * attempts and whole-case aggregates, observed in one read-only transaction.
+ */
+export const getPipelineStatus = async (
+  caseId: string,
+  query: RunQuery = {}
+): Promise<PipelineStatus> =>
+  request(
+    `/api/cases/${encodeURIComponent(caseId)}/pipeline-status${runQueryString(query)}`
+  );
 
 /** R04 grouped invocations, newest sequence first (distinct from stage history). */
 export const getInvestigationRuns = async (

@@ -30,20 +30,15 @@ import {
 import { ApiError } from '../services/api-error';
 import { useCaseStore } from '../stores/case-store';
 import {
-  buildInspectorUrl,
   buildViewHref,
-  CHANGES_PARAMS,
-  INSPECTOR_PARAMS,
-  isHistoricalView,
-  parseAdHocChangesSelection,
-  readSnapshotSelector,
   recallCaseViewHref,
   rememberCaseViewHref,
   sanitizeViewUrl,
-  stripHistoricalSelector,
   viewFromPathSegment,
   type CaseViewId,
 } from '../services/deep-links';
+import { CaseRouteGate } from '../app/case-route-guard';
+import { decideCaseRoute, type CaseRouteDecision } from '../app/case-route-decision';
 import Button from '../components/design-system/Button';
 import Card from '../components/design-system/Card';
 import { CardHeader, CardTitle, CardBody } from '../components/design-system/Card';
@@ -116,119 +111,6 @@ function destinationFor(view: CaseViewId): NavDestination {
   return NAV_DESTINATIONS.find((destination) => destination.view === view) ?? NAV_DESTINATIONS[0];
 }
 
-/** Short, stable rendering of an observation ID inside gate copy. */
-function shortenSnapshotId(value: string): string {
-  return value.length > 12 ? `${value.slice(0, 8)}…` : value;
-}
-
-/**
- * The one decision that governs a case-workspace URL.
- *
- * The citation redirect, the historical gate and the allowlist canonicalisation
- * are alternatives, never independent effects: only one of them acts on a given
- * URL, so a redirect can never strip a snapshot and no gate can be undone by a
- * rewrite that races it.
- */
-type CaseRouteDecision =
-  | { kind: 'view' }
-  /** A current-only view carries a `snapshot`: render the gate, mount nothing. */
-  | { kind: 'unsupported-history'; snapshotId: string; openCurrentHref: string }
-  /** `snapshot` is empty, oversized or ambiguous: unavailable, never live data. */
-  | { kind: 'invalid-history'; reason: string; openCurrentHref: string }
-  /** Evidence with both a pin and a citation: two explicit user choices only. */
-  | {
-      kind: 'citation-conflict';
-      snapshotId: string;
-      keepSnapshotHref: string;
-      citationHref: string;
-    }
-  /** A legacy citation-only link: one `replace` redirect to Evidence. */
-  | { kind: 'redirect-citation'; href: string };
-
-/**
- * Classify one case-workspace URL into exactly one of those outcomes.
- *
- * Historical selectors are never dropped to reveal live data, a citation is
- * never forwarded as proof of a pinned observation, and only an allowlist-valid
- * citation is ever encoded into a destination.
- */
-function decideCaseRoute(
-  caseId: string,
-  view: CaseViewId,
-  routeParams: URLSearchParams
-): CaseRouteDecision {
-  // "Open current": strip both historical selectors and keep only this view's
-  // valid browse state, so the escape can never resurrect the citation redirect.
-  const openCurrentParams = stripHistoricalSelector(routeParams);
-  openCurrentParams.delete(INSPECTOR_PARAMS.citation);
-  const openCurrentHref = buildViewHref(caseId, view, openCurrentParams);
-
-  // Validate the citation through the evidence allowlist: only this value is
-  // encoded into another route, never the raw query string.
-  const citationId = sanitizeViewUrl('evidence', routeParams).params.get(
-    INSPECTOR_PARAMS.citation
-  );
-
-  const snapshot = readSnapshotSelector(routeParams);
-  if (snapshot.state === 'invalid' || snapshot.state === 'conflicting') {
-    return {
-      kind: 'invalid-history',
-      reason: snapshot.reason ?? 'The snapshot selector is not usable.',
-      openCurrentHref,
-    };
-  }
-
-  const snapshotId = snapshot.snapshotId;
-  if (snapshotId) {
-    // A current-only reader must never reinterpret a frozen link as live data.
-    if (!isHistoricalView(view)) {
-      return { kind: 'unsupported-history', snapshotId, openCurrentHref };
-    }
-    // A citation is frozen by its own ID and cannot prove membership of the
-    // pinned observation, so neither selector is read until the operator picks.
-    if (view === 'evidence' && citationId) {
-      const keepSnapshotParams = new URLSearchParams(routeParams);
-      keepSnapshotParams.delete(INSPECTOR_PARAMS.citation);
-      return {
-        kind: 'citation-conflict',
-        snapshotId,
-        keepSnapshotHref: buildViewHref(caseId, 'evidence', keepSnapshotParams),
-        citationHref: buildInspectorUrl(caseId, { citationId }),
-      };
-    }
-    // Evidence/Changes keep the pin and the rest of their allowlisted state.
-    return { kind: 'view' };
-  }
-
-  // No explicit snapshot selector: a legacy citation-only link still lands on the
-  // evidence inspector once. A historical destination that names its own context —
-  // an explicit ad-hoc mode or a `baselineSnapshot`/`targetSnapshot` pair, complete
-  // or not — stays where it is and drops the stray citation instead, so an
-  // incomplete selection can be corrected instead of being destroyed.
-  if (!citationId || view === 'evidence') return { kind: 'view' };
-  if (view === 'changes' && changesNamesOwnHistory(routeParams)) {
-    return { kind: 'view' };
-  }
-  return { kind: 'redirect-citation', href: buildInspectorUrl(caseId, { citationId }) };
-}
-
-/**
- * Changes is a historical view: an ad-hoc mode or either side of an explicit
- * comparison pair is the operator's own frozen context, so a stray citation must
- * not redirect away from it. Presence (not validity) counts, so an incomplete or
- * blank selection stays visible for correction.
- */
-function changesNamesOwnHistory(params: URLSearchParams): boolean {
-  const adHoc = parseAdHocChangesSelection(params);
-  return (
-    adHoc.active ||
-    adHoc.baselineSnapshotId !== null ||
-    adHoc.targetSnapshotId !== null ||
-    params.has(CHANGES_PARAMS.baselineSnapshot) ||
-    params.has(CHANGES_PARAMS.targetSnapshot)
-  );
-}
-
 function buildNavGroups(openExceptionsCount: number): NavGroup[] {
   return NAV_GROUP_LAYOUT.map((group) => ({
     id: group.id,
@@ -253,11 +135,24 @@ const CaseIntelligenceCenter: React.FC = () => {
 
   const { setActiveCase, setCaseDetail, clearActiveCase } = useCaseStore();
 
-  // Fetch case data
+  // R02 — one decision point for redirect, gate and canonicalisation. It is
+  // resolved before the case query so a blocked URL never reads current data.
+  const routeParams = useMemo(
+    () => new URLSearchParams(location.search),
+    [location.search]
+  );
+  const routeDecision: CaseRouteDecision = useMemo(
+    () => (id && currentView ? decideCaseRoute(id, currentView, routeParams) : { kind: 'view' }),
+    [id, currentView, routeParams]
+  );
+  const currentViewLabel = currentView ? destinationFor(currentView).label : 'view';
+
+  // Fetch case data only for an ordinary view: a gate or redirect owns every
+  // other decision, and no current case detail may be read while it does.
   const { data: detailData, isLoading, error: queryError, refetch } = useQuery({
     queryKey: ['caseDetail', id],
     queryFn: () => getCaseDetail(id!),
-    enabled: !!id,
+    enabled: !!id && routeDecision.kind === 'view',
     refetchInterval: 15000, // Poll every 15 seconds
   });
 
@@ -304,22 +199,11 @@ const CaseIntelligenceCenter: React.FC = () => {
     () => (currentView ? sanitizeViewUrl(currentView, location.search) : null),
     [currentView, location.search]
   );
-  const routeParams = useMemo(
-    () => new URLSearchParams(location.search),
-    [location.search]
-  );
-  const currentViewLabel = currentView ? destinationFor(currentView).label : 'view';
   const canonicalHref =
     id && currentView && sanitizedUrl
       ? buildViewHref(id, currentView, sanitizedUrl.params)
       : null;
   const navGroups = buildNavGroups(activeCase?.openExceptionsCount ?? 0);
-
-  // R02 — one decision point for redirect, gate and canonicalisation.
-  const routeDecision: CaseRouteDecision = useMemo(
-    () => (id && currentView ? decideCaseRoute(id, currentView, routeParams) : { kind: 'view' }),
-    [id, currentView, routeParams]
-  );
 
   // The single navigation this workspace performs on its own: a legacy
   // citation-only link resolving once on Evidence.
@@ -363,6 +247,25 @@ const CaseIntelligenceCenter: React.FC = () => {
     if (canonicalHref && view === currentView) return canonicalHref;
     return recallCaseViewHref(id, view) ?? buildViewHref(id, view);
   };
+
+  // A gate or redirect must render before any case-specific chrome or reader
+  // mounts. The shared decision is the only judge of what this URL is.
+  if (routeDecision.kind !== 'view') {
+    if (routeDecision.kind === 'redirect-citation') {
+      return (
+        <div className="case-intelligence-center" role="status">
+          Opening the frozen citation on the evidence view…
+        </div>
+      );
+    }
+    return (
+      <div className="case-intelligence-center">
+        <div className="case-tab-content">
+          <CaseRouteGate decision={routeDecision} label={currentViewLabel} />
+        </div>
+      </div>
+    );
+  }
 
   if (isLoading) {
     return (
@@ -549,71 +452,7 @@ const CaseIntelligenceCenter: React.FC = () => {
         </div>
       </nav>
 
-      {/* Historical/current boundary: the decision above renders this state
-          before any view consumer mounts. Only the explicit link below removes
-          the historical selector, and it never revives a citation redirect. */}
-      {routeDecision.kind === 'unsupported-history' ? (
-        <div className="case-tab-content">
-          <div className="case-history-unavailable" role="alert">
-            <AlertTriangle size={24} />
-            <div>
-              <h3>Unsupported historical view</h3>
-              <p>
-                The {currentViewLabel} view only shows current data. This link carries a
-                frozen snapshot selector ({routeDecision.snapshotId}), so live data is not
-                shown here.
-              </p>
-              <div className="case-history-actions">
-                <Link className="case-history-link" to={routeDecision.openCurrentHref}>
-                  Open current {currentViewLabel}
-                </Link>
-              </div>
-            </div>
-          </div>
-        </div>
-      ) : routeDecision.kind === 'invalid-history' ? (
-        <div className="case-tab-content">
-          <div className="case-history-unavailable" role="alert">
-            <AlertTriangle size={24} />
-            <div>
-              <h3>Invalid historical selector</h3>
-              <p>
-                {routeDecision.reason} The {currentViewLabel} view therefore does not render
-                live data for this link, and the selector is not deleted for you.
-              </p>
-              <div className="case-history-actions">
-                <Link className="case-history-link" to={routeDecision.openCurrentHref}>
-                  Open current {currentViewLabel}
-                </Link>
-              </div>
-            </div>
-          </div>
-        </div>
-      ) : routeDecision.kind === 'citation-conflict' ? (
-        <div className="case-tab-content">
-          <div className="case-history-unavailable" role="alert">
-            <AlertTriangle size={24} />
-            <div>
-              <h3>Snapshot and citation selectors conflict</h3>
-              <p>
-                This link pins observation {shortenSnapshotId(routeDecision.snapshotId)} and
-                also names a frozen citation. A citation is frozen by its own ID, so it proves
-                nothing about that observation: neither is loaded here. Choose which one you
-                meant.
-              </p>
-              <div className="case-history-actions">
-                <Link className="case-history-link" to={routeDecision.keepSnapshotHref}>
-                  Keep snapshot {shortenSnapshotId(routeDecision.snapshotId)}
-                </Link>
-                <Link className="case-history-link" to={routeDecision.citationHref}>
-                  Open frozen citation by ID
-                </Link>
-              </div>
-            </div>
-          </div>
-        </div>
-      ) : (
-        <div className="case-tab-content" key={id}>
+      <div className="case-tab-content" key={id}>
           <Routes>
             <Route
               index
@@ -674,8 +513,7 @@ const CaseIntelligenceCenter: React.FC = () => {
             />
             <Route path="*" element={<div>Tab not found</div>} />
           </Routes>
-        </div>
-      )}
+      </div>
     </div>
   );
 };

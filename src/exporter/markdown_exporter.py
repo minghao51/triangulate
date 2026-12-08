@@ -28,6 +28,7 @@ class MarkdownExporter:
         # Build markdown content
         sections = [
             self._format_header(metadata),
+            self._format_analysis_disclosure(metadata),
             self._format_summary(results),
             self._format_key_findings(results),
             self._format_party_perspectives(results),
@@ -43,9 +44,14 @@ class MarkdownExporter:
         # Ensure output directory exists
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Write to file
-        with open(output_path, "w", encoding="utf-8") as f:
-            f.write(markdown_content)
+        # Write to file. The destination is chosen by the caller (the case
+        # service validates containment before calling); a filesystem failure is
+        # reported as a bounded OSError so the caller can fail the publication.
+        try:
+            with open(output_path, "w", encoding="utf-8") as f:
+                f.write(markdown_content)
+        except OSError as exc:
+            raise OSError(f"Failed to write markdown report: {exc}") from exc
 
     def _format_header(self, metadata: dict[str, Any]) -> str:
         """Format header section.
@@ -65,6 +71,49 @@ class MarkdownExporter:
         header += f"**Analyzed:** {queried_at}\n\n"
 
         return header
+
+    def _format_analysis_disclosure(self, metadata: dict[str, Any]) -> str:
+        """A prominent, factual analysis-coverage disclosure (A06).
+
+        A degraded or unknown analysis is stated before any findings so a reader
+        cannot mistake carried-forward claims for fresh analysis of this run. A
+        complete result writes nothing extra.
+        """
+        analysis = metadata.get("analysis")
+        if not isinstance(analysis, dict):
+            return ""
+        notice = analysis.get("notice")
+        coverage = analysis.get("coverage")
+        if coverage in {None, "complete"} and not notice:
+            return ""
+        lines = ["## Analysis coverage"]
+        if isinstance(notice, str) and notice:
+            lines.append(f"> **{notice}**")
+        counts = analysis.get("counts") or {}
+        parts = [
+            f"{counts.get('valid', 0)} valid",
+            f"{counts.get('validatedEmpty', 0)} validated empty",
+            f"{counts.get('fallback', 0)} fallback",
+            f"{counts.get('unavailable', 0)} unavailable",
+            f"{counts.get('unknown', 0)} unknown",
+        ]
+        lines.append(
+            "Recorded outcome counts: " + ", ".join(parts) + "."
+        )
+        preserved = analysis.get("preservedClaimCount")
+        if isinstance(preserved, int) and preserved > 0:
+            lines.append(
+                f"{preserved} stored claim(s) were carried forward from earlier "
+                "runs; they are not fresh analysis of this run."
+            )
+        result = analysis.get("reusedFromRunId")
+        if analysis.get("fresh") is False:
+            lines.append(
+                "The analysis was reused from an earlier run"
+                + (f" ({result})" if result else " whose identity could not be proven")
+                + ", so it is not fresh."
+            )
+        return "\n\n".join(lines)
 
     def _format_summary(self, results: dict[str, Any]) -> str:
         """Format summary section.

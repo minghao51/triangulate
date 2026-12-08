@@ -353,6 +353,88 @@ class RunHistoryItemDTO(BaseModel):
     message: str | None = None
 
 
+StageLatestReason = Literal["missing_timestamp", "conflicting_tie"]
+
+
+class StageAttemptSummaryDTO(BaseModel):
+    """One stage's latest recorded attempt, independent of the requested page.
+
+    ``latestDeterminable`` is ``False`` when a missing/unparseable timestamp or
+    conflicting statuses at the newest timestamp make the last attempt
+    unorderable; ``latestReason`` then says why. ``attemptsTotal`` is the
+    whole-case count for that stage, never the page count.
+    """
+
+    stage: str
+    attemptsTotal: int
+    latest: RunHistoryItemDTO | None = None
+    latestDeterminable: bool
+    latestReason: StageLatestReason | None = None
+
+
+class PipelinePointerDTO(BaseModel):
+    """The case pointer recorded at the same observation as the attempts."""
+
+    currentStage: str | None = None
+    status: str
+    updatedAt: str | None = None
+    generatingRunId: str | None = None
+    reportPublishedAt: str | None = None
+
+
+class PipelinePageDTO(BaseModel):
+    """One bounded, deterministic page of recorded stage attempts."""
+
+    items: list[RunHistoryItemDTO] = Field(default_factory=list)
+    total: int
+    limit: int
+    offset: int
+    hasMore: bool
+
+
+class PipelineCountsDTO(BaseModel):
+    """Whole-case attempt counts; never the current page's counts."""
+
+    total: int
+    success: int
+    error: int
+    running: int
+    pending: int
+    skipped: int
+
+
+class PipelineDurationDTO(BaseModel):
+    """Whole-case recorded-duration aggregate (known, non-negative values)."""
+
+    knownCount: int
+    totalMs: int
+    averageMs: float | None = None
+
+
+class PipelineObservedDTO(BaseModel):
+    """Newest recorded attempt time for the case, or null when none."""
+
+    latestStartedAt: str | None = None
+
+
+class PipelineStatusDTO(BaseModel):
+    """Bounded pipeline-monitor projection (A07 Part A).
+
+    Pointer, page and aggregates come from one read-only transaction and carry
+    one ``observedAt``. No field is a client fetch time; no Markdown, model or
+    writer work is involved.
+    """
+
+    caseId: str
+    observedAt: str
+    pointer: PipelinePointerDTO
+    page: PipelinePageDTO
+    counts: PipelineCountsDTO
+    stages: list[StageAttemptSummaryDTO] = Field(default_factory=list)
+    duration: PipelineDurationDTO
+    observed: PipelineObservedDTO
+
+
 class NarrativeDTO(BaseModel):
     id: str
     clusterId: str
@@ -363,11 +445,47 @@ class NarrativeDTO(BaseModel):
     mainEntities: list[str] = Field(default_factory=list)
 
 
+class AnalysisObservationDTO(BaseModel):
+    """A06 versioned analysis observation; every field is optional.
+
+    Legacy runs recorded no analysis observation. Those readers get ``None`` for
+    the whole object rather than an inferred success. ``fresh`` is a tri-state:
+    ``True`` only when this run re-extracted the articles, ``False`` when it
+    reused proven earlier analysis (or none could be proven), and ``None`` when
+    the extraction outcome itself is unclassifiable.
+    """
+
+    version: str | None = None
+    policyVersion: str | None = None
+    observed: bool | None = None
+    coverage: str | None = None
+    counts: dict[str, Any] = Field(default_factory=dict)
+    reasonCodes: list[str] = Field(default_factory=list)
+    articles: list[dict[str, Any]] = Field(default_factory=list)
+    preservedClaimCount: int | None = None
+    fresh: bool | None = None
+    reusedFromRunId: str | None = None
+    exactContent: bool | None = None
+    notice: str | None = None
+    withheld: bool | None = None
+
+
 class ReportDTO(BaseModel):
+    """The current stored report plus its recorded provenance.
+
+    ``generatingRunId``/``publishedAt`` identify the grouped run and the recorded
+    publication time of the artifact the case points at. Both are ``None`` when
+    the lineage cannot be proven (a legacy path-only report). ``analysis`` is
+    that run's versioned analysis observation, never the client's fetch time.
+    """
+
     status: Literal["generated", "pending"]
     markdownPath: str | None = None
     markdownContent: str | None = None
     manifestPath: str | None = None
+    generatingRunId: str | None = None
+    publishedAt: str | None = None
+    analysis: AnalysisObservationDTO | None = None
 
 
 class OsintArtifactDTO(BaseModel):
@@ -925,6 +1043,9 @@ class ArtifactDescriptorDTO(BaseModel):
     downloadUrl: str
     recordedChecksum: str | None = None
     checksumKind: ArtifactChecksumKind
+    #: Recorded publication time of this artifact row (A06), or null when the
+    #: row recorded none. Never a client fetch time.
+    publishedAt: str | None = None
 
 
 class SnapshotSummaryDTO(BaseModel):

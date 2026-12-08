@@ -1,0 +1,39 @@
+{
+  "version": "analysis-quality-eval-v1",
+  "category": "attribution",
+  "limits": [
+    "Deterministic classifier/aggregation policy only. It cannot judge whether a real report actually contradicts another report.",
+    "A label records the expected recorded classification for a synthetic claim list, not a truth verdict about any event.",
+    "Contested is a review signal, never a finding that one side is right."
+  ],
+  "cases": [
+    {
+      "id": "attributed_single_source_report_is_alleged",
+      "label": "One party's attributed statement from one source (human label: attributed, not corroborated)",
+      "claims": [
+        {"claim": "Minister Alpha said the talks failed.", "confidence": "MEDIUM", "verification_status": "ALLEGED"}
+      ],
+      "narrative_count": 1,
+      "expected": {"event_status": "ALLEGED", "claim_count": 1, "contested": false}
+    },
+    {
+      "id": "contradiction_between_parties_is_contested",
+      "label": "Two parties make opposing claims (human label: contradiction)",
+      "claims": [
+        {"claim": "Minister Alpha said the talks failed.", "confidence": "MEDIUM", "verification_status": "CONTESTED"},
+        {"claim": "Minister Beta said the talks succeeded.", "confidence": "MEDIUM", "verification_status": "CONTESTED"}
+      ],
+      "narrative_count": 2,
+      "expected": {"event_status": "CONTESTED", "claim_count": 2, "contested": true}
+    },
+    {
+      "id": "corroborated_multiple_sources_is_probable",
+      "label": "The same claim corroborated by two sources (human label: corroborated)",
+      "claims": [
+        {"claim": "The talks ended without agreement.", "confidence": "HIGH", "verification_status": "CONFIRMED"}
+      ],
+      "narrative_count": 1,
+      "expected": {"event_status": "CONFIRMED", "claim_count": 1, "contested": false}
+    }
+  ]
+}
