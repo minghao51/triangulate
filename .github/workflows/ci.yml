@@ -22,7 +22,9 @@ jobs:
           python-version: "3.11"
       - run: uv sync --frozen --all-extras
       - run: uv run ruff check src tests
-      - run: uv run pytest -q
+      # Modest coverage floor: a low bar that catches accidental deletion of whole
+      # suites, without rewarding filler tests. Raise deliberately, never reactively.
+      - run: uv run pytest -q --cov=src --cov-report=term:skip-covered --cov-fail-under=84
 
   frontend:
     runs-on: ubuntu-latest
@@ -38,7 +40,7 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run check
-      - run: npm run test:ci
+      - run: npx --no-install vitest run --coverage --coverage.reporter=text-summary --coverage.thresholds.lines=86 --coverage.thresholds.branches=78 --coverage.thresholds.functions=81 --coverage.thresholds.statements=84
 
   # Bounded browser gate: the refinement matrix on one Chromium project. The
   # specs mock every /api request same-origin and start only the Vite dev

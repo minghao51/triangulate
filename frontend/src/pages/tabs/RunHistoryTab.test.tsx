@@ -636,4 +636,43 @@ describe('RunHistoryTab grouped-run loading, ordering and pagination', () => {
     expect(region?.getAttribute('aria-label')).toMatch(/stage attempts/i);
     expect(region?.getAttribute('tabindex')).toBe('0');
   });
+
+  it('reaches the named scroll region through the document tab order', async () => {
+    apiMocks.getRunHistoryForCase.mockResolvedValue([makeRun('run-1')]);
+    apiMocks.getInvestigationRuns.mockResolvedValue(
+      groupedList([makeGroupedRun({ id: 'grouped-run-0002', sequence: 2 })])
+    );
+
+    const { container } = renderRuns('case-1');
+    await screen.findByText('RETRIEVE');
+
+    const region = screen.getByRole('region', { name: /^Stage attempts table/ });
+    // jsdom has no sequential focus navigation, so the walk applies the
+    // browser Tab rule: elements in source order whose tabIndex is not negative
+    // and that are not disabled.
+    const stops = Array.from(
+      container.querySelectorAll<HTMLElement>(
+        'a[href], button, input, select, textarea, [tabindex]'
+      )
+    ).filter(
+      (element) =>
+        element.tabIndex >= 0 &&
+        !element.hasAttribute('disabled') &&
+        !element.hasAttribute('hidden') &&
+        element.getAttribute('aria-hidden') !== 'true'
+    );
+
+    const regionIndex = stops.indexOf(region);
+    expect(regionIndex).toBeGreaterThan(-1);
+    // The grouped-run pager controls precede the table in source order, so a
+    // keyboard user tabs through them and still reaches the scroll region.
+    expect(regionIndex).toBeGreaterThan(0);
+    expect(stops.indexOf(region)).toBe(regionIndex);
+
+    for (const stop of stops.slice(0, regionIndex + 1)) {
+      stop.focus();
+      expect(document.activeElement).toBe(stop);
+    }
+    expect(document.activeElement).toBe(region);
+  });
 });

@@ -435,3 +435,37 @@ describe('CaseExplorer — pagination', () => {
     expect(within(pager() as HTMLElement).getByText('Showing 1–10 of 11 cases')).toBeDefined();
   });
 });
+
+describe('CaseExplorer — list-read error and empty states', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('shows the list-read error and re-fetches on Refresh instead of staying empty', async () => {
+    apiMocks.getCases.mockRejectedValueOnce(new Error('upstream unavailable'));
+    renderExplorer();
+
+    expect(
+      await screen.findByText('Failed to load cases: upstream unavailable')
+    ).toBeDefined();
+    expect(rowTitles()).toHaveLength(0);
+
+    apiMocks.getCases.mockResolvedValueOnce([cases[1]]);
+    fireEvent.click(screen.getByRole('button', { name: /Refresh/i }));
+
+    expect(await screen.findByText('Two open exceptions')).toBeDefined();
+    await waitFor(() => expect(screen.queryByText(/Failed to load cases/)).toBeNull());
+    expect(apiMocks.getCases).toHaveBeenCalledTimes(2);
+  });
+
+  it('renders the empty case list state without an error or stale rows', async () => {
+    apiMocks.getCases.mockResolvedValue([]);
+    renderExplorer();
+
+    expect(await screen.findByText('No cases found')).toBeDefined();
+    expect(rowTitles()).toHaveLength(0);
+    expect(statValue('Total')).toBe('0');
+    expect(screen.queryByText(/Failed to load cases/)).toBeNull();
+    expect(pager()).toBeNull();
+  });
+});

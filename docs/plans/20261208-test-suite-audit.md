@@ -237,4 +237,64 @@ not a regression from this change.
 `uv run ruff check src tests` clean; `npm run check` clean; `triangulate.db`
 SHA-256 unchanged.
 
+## Round 3 — crossing the browser engines, CI and the rest
+
+### Full Playwright matrix across engines
+
+- Chromium (375/768/1280 + journeys): 234 passed, 4 skipped.
+- WebKit (1280 + 375) and Firefox journeys: **157 passed, 3 skipped** after
+  `npx playwright install firefox webkit` (the earlier absence was a host
+  tooling gap, not a product regression).
+- Whole matrix: 391 passed, 7 skipped, 0 failed.
+
+### CI
+
+- First run failed only in the gate job: ubuntu26.04 runners are not supported
+  by `playwright install --with-deps chromium`. The refinement config already
+  uses `channel: 'chrome'`, so the install step was removed and replaced by a
+  `google-chrome --version` preflight.
+- Coverage floors added (modest by design): backend
+  `uv run pytest -q --cov=src --cov-fail-under=84` (actual 85.37%); frontend
+  vitest thresholds lines 86 / branches 78 / functions 81 / statements 84
+  (actual 87.0 / 79.7 / 82.9 / 85.1).
+- Changed-lines diff-cover gate is **not** configured; it remains the optional
+  next step (`diff-cover coverage.xml --compare-branch=origin/main`).
+
+### Remaining gaps closed
+
+- Backend: conflicting explicit `publisher_key` priority; corrupt FTS shadow
+  table reported unavailable; empty-case index rebuild preserves other cases.
+  The corrupted-index test exposed a defect fixed in `src/storage/search.py`
+  (the probe checked `sqlite_master` presence but not FTS5 shadow tables).
+- Frontend: CaseExplorer error+retry and empty list; Dashboard list-read error
+  and empty state; run-history scroll region reachable in the Tab order;
+  RFC 5987 `filename*` download header implemented in `api.ts` and tested.
+- Fixed a race in a `ChangesTab` test (URL replaced before the run-changes
+  query fired) that flaked under CPU contention.
+
+### Still open / not done
+
+- `MonitoringCenter` has no arrow-key tab contract (plain buttons with
+  `aria-selected`); no test added.
+- `Dashboard` destructures only `data` from `getMonitoringSummary`, so a
+  rejected summary read is not shown as an error — a production limitation,
+  left documented rather than asserted as correct.
+- `CaseExplorer` error banner has no `role="alert"`.
+- Changed-lines coverage gate (above).
+
+### Final state
+
+| Suite | Baseline | Now |
+| --- | --- | --- |
+| Backend test functions | 747 | **646** |
+| `uv run pytest -q` | 1033 passed | **972 passed, 7 deselected** |
+| Backend coverage | 86% | **85.37%** |
+| Frontend vitest tests | 674 (2 failing) | **552 passed** |
+| Playwright (all engines) | n/a | **391 passed, 7 skipped** |
+
+Local cleanup: removed the stale root `node_modules/` caches and the abandoned
+`frontend/pnpm-*` files (repo tracks `package-lock.json`); root `.gitignore`
+now ignores `node_modules/`, `.vite/`, `.vitest-cache/`. No Docker artifacts
+belonged to this repository, so nothing was pruned.
+
 

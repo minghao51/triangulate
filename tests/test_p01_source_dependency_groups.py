@@ -421,6 +421,28 @@ class TestIdentityAndFingerprint:
         assert unknown.key is None
         assert unknown.host is None
 
+    def test_conflicting_explicit_publisher_keys_keep_first_priority_source(self):
+        """A later weaker metadata source must not override the capture's explicit key."""
+        explicit_conflict = resolve_publisher_identity(
+            publisher="Meridian Wire",
+            source_url="https://wire.example.com/doc",
+            metadata_sources=(
+                {"publisher_key": "Meridian-Wire"},
+                {"publisher_key": "Rival-Wire"},
+            ),
+        )
+        assert explicit_conflict.key == "meridian-wire"
+        assert explicit_conflict.provisional is False
+
+        # An explicit key in a lower-priority source still beats the host fallback.
+        explicit_in_second_source = resolve_publisher_identity(
+            publisher="Meridian Wire",
+            source_url="https://wire.example.com/doc",
+            metadata_sources=({}, {"publisher_key": "Meridian-Wire"}),
+        )
+        assert explicit_in_second_source.key == "meridian-wire"
+        assert explicit_in_second_source.provisional is False
+
     def test_fingerprint_requires_200_non_whitespace_code_points(self):
         below = "a" * (MIN_COPY_NON_WHITESPACE_CODE_POINTS - 1)
         at_threshold = "a" * MIN_COPY_NON_WHITESPACE_CODE_POINTS

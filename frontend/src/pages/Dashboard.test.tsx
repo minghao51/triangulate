@@ -252,3 +252,46 @@ describe('Dashboard — two reads, counts-only queue', () => {
     expect(screen.getByText('Not provided by the API')).toBeDefined();
   });
 });
+
+describe('Dashboard — read failure and empty states', () => {
+  const emptySummary = {
+    cases: {},
+    review: {},
+    pipeline: {},
+    intake: {},
+    evaluation: {},
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    apiMocks.getCases.mockResolvedValue([]);
+    apiMocks.getMonitoringSummary.mockResolvedValue(emptySummary);
+  });
+
+  it('shows an explicit error when the case-list read fails', async () => {
+    apiMocks.getCases.mockRejectedValueOnce(new Error('cases unavailable'));
+    renderDashboard();
+
+    expect(await screen.findByText('Failed to load cases: cases unavailable')).toBeDefined();
+    expect(screen.queryByTestId('dashboard-queue-item')).toBeNull();
+  });
+
+  it('renders the empty-dashboard states without inventing cases or health', async () => {
+    renderDashboard();
+
+    expect(await screen.findByText('No recorded cases')).toBeDefined();
+    expect(screen.getByText('No recorded cases to queue')).toBeDefined();
+    expect(screen.getByText('No cases yet')).toBeDefined();
+    expect(screen.getByTestId('dashboard-observed-material').textContent).toBe(
+      '0 cases · 0 articles'
+    );
+    expect(screen.getByTestId('dashboard-observed-review').textContent).toBe(
+      '0 events · 0 review items'
+    );
+    expect(screen.getByTestId('dashboard-last-observed').textContent).toContain('Never recorded');
+    expect(screen.queryByText(/Failed to load cases/)).toBeNull();
+    expect(screen.queryByTestId('dashboard-queue-item')).toBeNull();
+    expect(apiMocks.getCases).toHaveBeenCalledTimes(1);
+    expect(apiMocks.getMonitoringSummary).toHaveBeenCalledTimes(1);
+  });
+});

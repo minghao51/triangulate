@@ -541,6 +541,30 @@ export const getEvaluationForCase = async (caseId: string): Promise<EvaluationSu
 export const getMonitoringSummary = async (): Promise<MonitoringSummary> =>
   request('/api/monitoring/summary');
 
+/**
+ * Pick the download name from Content-Disposition. RFC 5987 `filename*` carries
+ * the percent-encoded UTF-8 name and takes precedence when present; the plain
+ * `filename` parameter (quoted or bare) is the fallback.
+ */
+function parseContentDispositionFilename(header: string): string | null {
+  const extended = header.match(/filename\*\s*=\s*([^;]+)/i);
+  if (extended) {
+    const raw = extended[1].trim().replace(/^"(.*)"$/, '$1');
+    const valueMatch = raw.match(/^[^']*'[^']*'(.*)$/);
+    if (valueMatch?.[1]) {
+      try {
+        return decodeURIComponent(valueMatch[1]);
+      } catch {
+        // Malformed percent-encoding falls through to the plain parameter.
+      }
+    }
+  }
+  const quoted = header.match(/filename\s*=\s*"([^"]*)"/i);
+  if (quoted?.[1]) return quoted[1];
+  const bare = header.match(/(?:^|;)\s*filename\s*=\s*([^;\s]+)/i);
+  return bare?.[1] || null;
+}
+
 async function downloadBlob(path: string, fallbackName: string): Promise<void> {
   if (USE_STATIC_DATA) {
     const staticPath = mapStaticPath(path);
@@ -576,8 +600,7 @@ async function downloadBlob(path: string, fallbackName: string): Promise<void> {
 
   const blob = await response.blob();
   const contentDisposition = response.headers.get('Content-Disposition') ?? '';
-  const filenameMatch = contentDisposition.match(/filename="?([^"]+)"?/i);
-  const filename = filenameMatch?.[1] ?? fallbackName;
+  const filename = parseContentDispositionFilename(contentDisposition) ?? fallbackName;
   const objectUrl = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = objectUrl;

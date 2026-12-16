@@ -50,6 +50,20 @@ def probe_search_capability(session: Session) -> SearchCapability:
     ).first()
     if not found:
         return SearchCapability(False, "FTS5 module is available, but case_search_index is missing (migration 15 is not applied).")
+    # An FTS5 virtual table left in sqlite_master without its shadow tables is
+    # broken: the cheap LIMIT 0 resolve below still succeeds, so check them too.
+    shadows = session.execute(
+        text(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN (:data, :idx)"
+        ),
+        {"data": f"{TABLE}_data", "idx": f"{TABLE}_idx"},
+    ).scalars().all()
+    if len(set(shadows)) < 2:
+        return SearchCapability(
+            False,
+            "case_search_index is incomplete (FTS5 shadow tables are missing); "
+            "rebuild the search index.",
+        )
     # Compile/resolve the virtual table without scanning its corpus.
     session.execute(text(f"SELECT rowid FROM {TABLE} LIMIT 0"))
     return SearchCapability(True)

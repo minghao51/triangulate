@@ -272,10 +272,13 @@ describe('ChangesTab', () => {
     await waitFor(() =>
       expect(screen.getByTestId('location').textContent).toContain('run=run-2')
     );
-    expect(apiMocks.getRunChanges).toHaveBeenCalledWith('case-1', 'run-2', {
-      limit: 25,
-      offset: 0,
-    });
+    // The URL can update before the replaced run's changes query fires.
+    await waitFor(() =>
+      expect(apiMocks.getRunChanges).toHaveBeenCalledWith('case-1', 'run-2', {
+        limit: 25,
+        offset: 0,
+      })
+    );
     expect(
       screen.queryByText(/No grouped runs recorded/i)
     ).toBeNull();

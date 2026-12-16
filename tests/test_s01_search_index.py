@@ -14,9 +14,9 @@ from src.storage.models import (
 )
 from src.storage.captures import record_evidence_capture
 from src.storage.search import (
-    delete_index_row, deterministic_rowid, probe_search_capability,
-    rebuild_case_search_index, sync_evidence_index, sync_event_index,
-    upsert_index_row,
+    delete_index_row, deterministic_rowid, indexed_counts,
+    probe_search_capability, rebuild_case_search_index, sync_evidence_index,
+    sync_event_index, upsert_index_row,
 )
 from src.storage.write_guard import claim_case_ownership, new_writer_token
 
@@ -53,6 +53,48 @@ def _dump(session):
         "SELECT case_id,entity_type,entity_id,title,body,signature,event_id,party_id,publisher,status,published_at "
         "FROM case_search_index ORDER BY case_id,entity_type,entity_id"
     )))
+
+
+def test_corrupted_index_shadow_table_is_reported_unavailable(tmp_path):
+    """A table left in sqlite_master but broken must not probe as available."""
+    path = str(tmp_path / "search.sqlite")
+    db = _db(tmp_path)
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("DROP TABLE case_search_index_data")
+        connection.commit()
+    finally:
+        connection.close()
+    with db.get_session_sync() as session:
+        assert session.execute(
+            text("SELECT max(version) FROM _migrations")
+        ).scalar() >= 15
+        assert session.execute(
+            text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='case_search_index'")
+        ).first()
+        capability = probe_search_capability(session)
+        assert capability.available is False
+        assert capability.reason
+
+
+def test_rebuild_empty_case_reports_zero_and_preserves_other_case_rows(tmp_path):
+    """Rebuilding a case with no indexed entities must not touch another case."""
+    db = _db(tmp_path)
+    with db.get_session_sync() as session:
+        _case(session, "B")
+        session.add(TopicCase(
+            id="EMPTY", query="EMPTY", slug="EMPTY", status=CaseStatus.DISCOVERING,
+        ))
+        session.flush()
+        before = _dump(session)
+        assert {row[0] for row in before} == {"B"}
+        result = rebuild_case_search_index(session, "EMPTY")
+        assert result["capability"].available is True
+        assert result["counts"] == {"evidence": 0, "claim": 0}
+        assert _dump(session) == before
+        assert indexed_counts(session, "EMPTY") == {"evidence": 0, "claim": 0}
+        assert indexed_counts(session, "B") == {"evidence": 1, "claim": 1}
+        session.commit()
 
 
 def test_current_evidence_and_claim_index_updates_and_rollback(tmp_path):

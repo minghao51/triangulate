@@ -245,6 +245,17 @@ describe('request: download filename derivation', () => {
       header: 'attachment',
       expected: 'case-1.md',
     },
+    {
+      name: 'prefers a percent-decoded RFC 5987 filename* over filename',
+      header:
+        'attachment; filename="fallback.md"; filename*=UTF-8\'\'%E2%82%AC_report.md',
+      expected: '€_report.md',
+    },
+    {
+      name: 'decodes filename* when no plain filename is present',
+      header: 'attachment; filename*=UTF-8\'\'report%20%E2%82%AC.md',
+      expected: 'report €.md',
+    },
   ])('$name', async ({ header, expected }) => {
     apiMode();
     const fetchMock = installFetch();
