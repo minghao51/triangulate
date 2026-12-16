@@ -48,6 +48,11 @@ venv/
 env/
 ENV/
 
+# Node module and tool caches (frontend has its own .gitignore)
+node_modules/
+.vite/
+.vitest-cache/
+
 # Notebooks
 .ipynb_checkpoints/
 
