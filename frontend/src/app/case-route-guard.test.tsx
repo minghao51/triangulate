@@ -183,23 +183,6 @@ describe('A03 — route-level historical selector guard', () => {
     }
   });
 
-  it.each(ROUTE_CASES)(
-    '$label mounts its intended current reader when the route is unpinned',
-    async (routeCase) => {
-      renderApp(routeCase.path);
-
-      expect(
-        await screen.findByRole(
-          'heading',
-          { name: routeCase.heading, level: 1 },
-          LAZY_TIMEOUT
-        )
-      ).toBeDefined();
-      expect(requestedLocation()).toBe(routeCase.path);
-      expect(apiMocks[routeCase.read]).toHaveBeenCalledTimes(1);
-    }
-  );
-
   describe.each(ROUTE_CASES)('$label', (routeCase) => {
     it.each(BLOCKED_SELECTORS)(
       'blocks $id before any current read and keeps the pinned URL',
@@ -231,19 +214,24 @@ describe('A03 — route-level historical selector guard', () => {
       }
     );
 
-    it('the explicit escape removes the pin and mounts the intended reader', async () => {
+    it('flows from the pinned route through escape to the intended current reader', async () => {
       const pinned = `${routeCase.path}?snapshot=snap-gate-1`;
       renderApp(pinned);
 
-      const escape = await screen.findByRole(
-        'link',
-        { name: `Open current ${routeCase.label}` },
-        LAZY_TIMEOUT
-      );
+      // Pinned route is blocked before any current read.
+      expect(
+        await screen.findByText('Unsupported historical view', {}, LAZY_TIMEOUT)
+      ).toBeDefined();
       expect(requestedLocation()).toBe(pinned);
+      const escape = screen.getByRole('link', {
+        name: `Open current ${routeCase.label}`,
+      });
+      expect(escape.getAttribute('href')).toBe(routeCase.path);
+      await settle();
+      expectNoCurrentReads();
 
+      // Explicit escape removes the pin and mounts the intended reader.
       fireEvent.click(escape);
-
       await waitFor(() => expect(requestedLocation()).toBe(routeCase.path), LAZY_TIMEOUT);
       expect(
         await screen.findByRole(

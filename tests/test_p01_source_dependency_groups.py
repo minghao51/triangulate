@@ -364,34 +364,33 @@ def member_of(summary: dict, evidence_id: str) -> dict:
 
 class TestUrlNormalization:
     @pytest.mark.parametrize(
-        ("raw", "expected"),
+        ("raw", "expected", "distinct_from"),
         [
             (
                 "HTTPS://Example.COM:443/a/B/?utm_source=x&utm_medium=y&b=2#frag",
                 "https://example.com/a/B/?b=2",
+                None,
             ),
-            ("http://example.com:80", "http://example.com/"),
+            ("http://example.com:80", "http://example.com/", None),
             (
                 "http://example.com:8080/a/?FBCLID=1&GCLID=2&keep=Yes",
                 "http://example.com:8080/a/?keep=Yes",
+                None,
             ),
-            ("https://bücher.example/pfad/", "https://xn--bcher-kva.example/pfad/"),
-            ("https://example.com/a/", "https://example.com/a/"),
-            ("http://example.com/a", "http://example.com/a"),
-            ("javascript:alert(1)", None),
-            ("ftp://example.com/a", None),
-            ("not a url", None),
-            ("", None),
-            (None, None),
+            ("https://bücher.example/pfad/", "https://xn--bcher-kva.example/pfad/", None),
+            ("https://example.com/a/", "https://example.com/a/", None),
+            ("http://example.com/a", "http://example.com/a", "https://example.com/a"),
+            ("javascript:alert(1)", None, None),
+            ("ftp://example.com/a", None, None),
+            ("not a url", None, None),
+            ("", None, None),
+            (None, None, None),
         ],
     )
-    def test_canonicalization(self, raw, expected):
+    def test_canonicalization(self, raw, expected, distinct_from):
         assert normalize_source_url(raw) == expected
-
-    def test_http_and_https_are_not_equated(self):
-        assert normalize_source_url("http://example.com/a") != normalize_source_url(
-            "https://example.com/a"
-        )
+        if distinct_from is not None:
+            assert normalize_source_url(raw) != normalize_source_url(distinct_from)
 
 
 class TestIdentityAndFingerprint:
@@ -413,25 +412,23 @@ class TestIdentityAndFingerprint:
         assert provisional.key == "wire.example.com"
         assert provisional.provisional is True
 
-    def test_display_name_alone_stays_unknown(self):
-        identity = resolve_publisher_identity(
+        # Display name alone stays unknown without a source URL or explicit key.
+        unknown = resolve_publisher_identity(
             publisher="Meridian Wire",
             source_url=None,
             metadata_sources=({},),
         )
-        assert identity.key is None
-        assert identity.host is None
-
-    def test_short_text_never_produces_a_copy_fingerprint(self):
-        fingerprint, count = copy_fingerprint(SHORT_BODY)
-        assert fingerprint is None
-        assert count < MIN_COPY_NON_WHITESPACE_CODE_POINTS
+        assert unknown.key is None
+        assert unknown.host is None
 
     def test_fingerprint_requires_200_non_whitespace_code_points(self):
         below = "a" * (MIN_COPY_NON_WHITESPACE_CODE_POINTS - 1)
         at_threshold = "a" * MIN_COPY_NON_WHITESPACE_CODE_POINTS
         assert copy_fingerprint(below)[0] is None
         assert copy_fingerprint(at_threshold)[0] is not None
+        short_fingerprint, short_count = copy_fingerprint(SHORT_BODY)
+        assert short_fingerprint is None
+        assert short_count < MIN_COPY_NON_WHITESPACE_CODE_POINTS
 
     def test_fingerprint_collapses_nfkc_case_and_whitespace(self):
         left = copy_fingerprint("STRASSE   " + "x " * 250)
@@ -500,6 +497,53 @@ class TestGroupingDeterminism:
         assert first["unknown_publisher_count"] == 1
         assert first["independence_status"] == "dependency_detected"
 
+        # Without any identity edge, independence stays explicitly unknown.
+        no_edges = build_source_summary(
+            case_id="case-1",
+            scope="case",
+            claim_id=None,
+            claim_signature=None,
+            members=[_member("ev-a"), _member("ev-b", publisher_key="other")],
+        )
+        assert no_edges["independence_status"] == "unknown"
+        assert no_edges["dependency_group_count"] == 2
+
+    def test_transitive_edges_form_one_dependency_group(self):
+        """A~B by publisher and B~C by URL must put A, B and C in one group."""
+        members = [
+            _member("ev-a", publisher_key="pub-a", source_url="https://a.example/x"),
+            _member("ev-b", publisher_key="pub-a", source_url="https://b.example/x"),
+            _member("ev-c", publisher_key="pub-c", source_url="https://b.example/x"),
+        ]
+        summary = build_source_summary(
+            case_id="case-1",
+            scope="case",
+            claim_id=None,
+            claim_signature=None,
+            members=members,
+        )
+
+        assert summary["dependency_group_count"] == 1
+        assert summary["independence_status"] == "dependency_detected"
+        group = group_of(summary, "ev-a")
+        assert group["id"] == group_of(summary, "ev-c")["id"]
+        assert {member["evidence_id"] for member in group["members"]} == {
+            "ev-a",
+            "ev-b",
+            "ev-c",
+        }
+        assert group["reasons"] == ["same_publisher", "same_source_url"]
+        assert member_of(summary, "ev-a")["dependency_reasons"] == [
+            "same_publisher"
+        ]
+        assert member_of(summary, "ev-c")["dependency_reasons"] == [
+            "same_source_url"
+        ]
+        assert set(member_of(summary, "ev-b")["dependency_reasons"]) == {
+            "same_publisher",
+            "same_source_url",
+        }
+
     def test_documented_origin_and_case_article_edges(self):
         members = [
             _member("ev-a", publisher_key="a", explicit_origin_key="origin-1"),
@@ -519,17 +563,6 @@ class TestGroupingDeterminism:
         assert group_of(summary, "ev-a")["reasons"] == ["documented_common_origin"]
         assert group_of(summary, "ev-c")["id"] == group_of(summary, "ev-d")["id"]
         assert group_of(summary, "ev-c")["reasons"] == ["same_case_article"]
-
-    def test_independence_stays_unknown_without_edges(self):
-        summary = build_source_summary(
-            case_id="case-1",
-            scope="case",
-            claim_id=None,
-            claim_signature=None,
-            members=[_member("ev-a"), _member("ev-b", publisher_key="other")],
-        )
-        assert summary["independence_status"] == "unknown"
-        assert summary["dependency_group_count"] == 2
 
 
 class TestDatabaseReadModels:
@@ -629,13 +662,6 @@ class TestDatabaseReadModels:
 
         assert wrong_case is None
 
-    def test_unknown_case_is_none(self, workbench):
-        session = db_session()
-        try:
-            assert read_source_summary(session, case_id="missing") is None
-        finally:
-            session.close()
-
     def test_get_reads_create_nothing(self, workbench):
         session = db_session()
         try:
@@ -699,6 +725,24 @@ class TestHttpContract:
         assert "publisherKeyProvisional" in member
         assert "dependencyReasons" in member
 
+        # An empty case is still a valid summary with zeroed counts.
+        session = db_session()
+        try:
+            _add_case(session, "case-p01-empty", "Empty case")
+            session.commit()
+        finally:
+            session.close()
+        empty = client.get("/api/cases/case-p01-empty/sources")
+        assert empty.status_code == 200
+        empty_payload = empty.json()
+        assert empty_payload["evidenceCount"] == 0
+        assert empty_payload["dependencyGroupCount"] == 0
+        assert empty_payload["distinctPublisherCount"] == 0
+        assert empty_payload["unknownPublisherCount"] == 0
+        assert empty_payload["independenceStatus"] == "unknown"
+        assert empty_payload["groups"] == []
+        assert empty_payload["publisherCounts"] == []
+
     def test_claim_selector_camel_snake_and_conflict(self, client):
         camel = client.get(
             f"/api/cases/{CASE_ID}/sources", params={"claimId": "claim-p01-a"}
@@ -720,6 +764,11 @@ class TestHttpContract:
 
     def test_unknown_case_and_claim_are_404(self, client):
         assert client.get("/api/cases/missing/sources").status_code == 404
+        session = db_session()
+        try:
+            assert read_source_summary(session, case_id="missing") is None
+        finally:
+            session.close()
         assert (
             client.get(
                 f"/api/cases/{CASE_ID}/sources",
@@ -734,24 +783,6 @@ class TestHttpContract:
             ).status_code
             == 404
         )
-
-    def test_empty_case_is_a_valid_empty_summary(self, client, tmp_path):
-        session = db_session()
-        try:
-            _add_case(session, "case-p01-empty", "Empty case")
-            session.commit()
-        finally:
-            session.close()
-        response = client.get("/api/cases/case-p01-empty/sources")
-        assert response.status_code == 200
-        payload = response.json()
-        assert payload["evidenceCount"] == 0
-        assert payload["dependencyGroupCount"] == 0
-        assert payload["distinctPublisherCount"] == 0
-        assert payload["unknownPublisherCount"] == 0
-        assert payload["independenceStatus"] == "unknown"
-        assert payload["groups"] == []
-        assert payload["publisherCounts"] == []
 
     def test_no_mutation_routes_for_sources(self, client):
         for method in ("post", "put", "patch", "delete"):

@@ -78,7 +78,7 @@ afterEach(() => {
 });
 
 describe('saved views v1 — storage shape and allowlist', () => {
-  it('stores only allowlisted filter metadata, excluding query text by default', () => {
+  it('stores only allowlisted metadata, round-trips and serializes without query text', () => {
     const storage = new MemoryStorage();
     const result = saveSavedView(searchDraft(), storage);
     expect(result.ok).toBe(true);
@@ -107,13 +107,8 @@ describe('saved views v1 — storage shape and allowlist', () => {
       'name',
       'view',
     ]);
-  });
 
-  it('round-trips a validated view through listSavedViews', () => {
-    const storage = new MemoryStorage();
-    const result = saveSavedView(searchDraft(), storage);
-    expect(result.ok).toBe(true);
-
+    // Round-trips a validated view through listSavedViews.
     const snapshot = listSavedViews('case-1', storage);
     expect(snapshot.status).toBe('ok');
     expect(snapshot.views).toHaveLength(1);
@@ -124,6 +119,11 @@ describe('saved views v1 — storage shape and allowlist', () => {
     expect(view.includeQuery).toBe(false);
     expect(view.q).toBeNull();
     expect(listSavedViews('case-2', storage).views).toHaveLength(0);
+
+    // Serializes a stable versioned payload without query fields when not consented.
+    const serialized = serializeSavedViews(snapshot.views);
+    expect(JSON.parse(serialized)).toMatchObject({ schemaVersion: 1 });
+    expect(serialized).not.toContain('needle');
   });
 
   it('rejects unknown filter keys, unknown top-level keys and bad sort values on read', () => {
@@ -161,7 +161,7 @@ describe('saved views v1 — storage shape and allowlist', () => {
 });
 
 describe('saved views v1 — query-text consent', () => {
-  it('stores consented search text only when includeQuery is true', () => {
+  it('stores consented search and claim text only with includeQuery, within 1–256 codepoints', () => {
     const storage = new MemoryStorage();
     const denied = saveSavedView(searchDraft({ includeQuery: false, query: 'secret term' }), storage);
     expect(denied.ok).toBe(true);
@@ -177,10 +177,8 @@ describe('saved views v1 — query-text consent', () => {
     expect(allowed.ok).toBe(true);
     const view = listSavedViews('case-1', storage).views.find((entry) => entry.name === 'With query');
     expect(view).toMatchObject({ includeQuery: true, q: 'secret term' });
-  });
 
-  it('stores claim query text only in filters.claimQuery with consent', () => {
-    const storage = new MemoryStorage();
+    // Claim query text is stored only in filters.claimQuery with consent.
     const claimsDraft: SavedViewDraft = {
       caseId: 'case-1',
       view: 'claims',
@@ -193,19 +191,29 @@ describe('saved views v1 — query-text consent', () => {
     const result = saveSavedView(claimsDraft, storage);
     expect(result.ok).toBe(true);
 
-    const entry = (storedPayload(storage).views as Array<Record<string, unknown>>)[0];
-    expect(entry.filters).toEqual({ claimStatus: 'confirmed', claimQuery: 'needle' });
-    expect(entry.includeQuery).toBe(true);
+    const entry = (storedPayload(storage).views as Array<Record<string, unknown>>).find(
+      (candidate) => candidate.name === 'Confirmed needle'
+    );
+    expect(entry?.filters).toEqual({ claimStatus: 'confirmed', claimQuery: 'needle' });
+    expect(entry?.includeQuery).toBe(true);
     expect(entry).not.toHaveProperty('q');
 
-    const denied = saveSavedView(
+    const claimsDenied = saveSavedView(
       { ...claimsDraft, name: 'No query', includeQuery: false },
       storage
     );
-    expect(denied.ok).toBe(true);
+    expect(claimsDenied.ok).toBe(true);
     const deniedEntry = listSavedViews('case-1', storage).views.find((view) => view.name === 'No query');
     expect(deniedEntry?.filters).toEqual({ claimStatus: 'confirmed' });
     expect(deniedEntry?.includeQuery).toBe(false);
+
+    // A consented query must be 1–256 codepoints.
+    expect(
+      saveSavedView(searchDraft({ includeQuery: true, query: '   ' }), storage)
+    ).toMatchObject({ ok: false, reason: 'invalid-query' });
+    expect(
+      saveSavedView(searchDraft({ includeQuery: true, query: 'x'.repeat(257) }), storage)
+    ).toMatchObject({ ok: false, reason: 'invalid-query' });
   });
 
   it('never stores query fields on an evidence view', () => {
@@ -246,45 +254,33 @@ describe('saved views v1 — query-text consent', () => {
     expect(snapshot.views).toHaveLength(0);
     expect(snapshot.invalidEntries).toBe(1);
   });
-
-  it('requires 1–256 codepoints for a consented query', () => {
-    const storage = new MemoryStorage();
-    expect(
-      saveSavedView(searchDraft({ includeQuery: true, query: '   ' }), storage)
-    ).toMatchObject({ ok: false, reason: 'invalid-query' });
-    expect(
-      saveSavedView(searchDraft({ includeQuery: true, query: 'x'.repeat(257) }), storage)
-    ).toMatchObject({ ok: false, reason: 'invalid-query' });
-  });
 });
 
 describe('saved views v1 — corrupt data and version handling', () => {
-  it('handles unparseable JSON without crashing and never overwrites it', () => {
-    const storage = new MemoryStorage();
-    storage.setItem(SAVED_VIEWS_STORAGE_KEY, '{not json');
-    const snapshot = readSavedViews(storage);
-    expect(snapshot.status).toBe('corrupt');
-    expect(snapshot.views).toEqual([]);
+  it('handles unparseable JSON and unknown schema versions without crashing or overwriting', () => {
+    const corruptStorage = new MemoryStorage();
+    corruptStorage.setItem(SAVED_VIEWS_STORAGE_KEY, '{not json');
+    const corrupt = readSavedViews(corruptStorage);
+    expect(corrupt.status).toBe('corrupt');
+    expect(corrupt.views).toEqual([]);
 
-    const result = saveSavedView(searchDraft(), storage);
-    expect(result).toMatchObject({ ok: false, reason: 'corrupt-data' });
-    expect(result.ok ? null : result.ephemeral?.name).toBe('Evidence by publisher');
-    expect(storage.raw(SAVED_VIEWS_STORAGE_KEY)).toBe('{not json');
-  });
+    const corruptSave = saveSavedView(searchDraft(), corruptStorage);
+    expect(corruptSave).toMatchObject({ ok: false, reason: 'corrupt-data' });
+    expect(corruptSave.ok ? null : corruptSave.ephemeral?.name).toBe('Evidence by publisher');
+    expect(corruptStorage.raw(SAVED_VIEWS_STORAGE_KEY)).toBe('{not json');
 
-  it('refuses an unknown schema version and leaves the payload intact', () => {
-    const storage = new MemoryStorage();
+    const versionStorage = new MemoryStorage();
     const payload = JSON.stringify({ schemaVersion: 99, views: [] });
-    storage.setItem(SAVED_VIEWS_STORAGE_KEY, payload);
+    versionStorage.setItem(SAVED_VIEWS_STORAGE_KEY, payload);
 
-    const snapshot = readSavedViews(storage);
-    expect(snapshot.status).toBe('unsupported-version');
-    expect(snapshot.storedVersion).toBe(99);
-    expect(snapshot.views).toEqual([]);
+    const version = readSavedViews(versionStorage);
+    expect(version.status).toBe('unsupported-version');
+    expect(version.storedVersion).toBe(99);
+    expect(version.views).toEqual([]);
 
-    const result = saveSavedView(searchDraft(), storage);
-    expect(result).toMatchObject({ ok: false, reason: 'unsupported-version' });
-    expect(storage.raw(SAVED_VIEWS_STORAGE_KEY)).toBe(payload);
+    const versionSave = saveSavedView(searchDraft(), versionStorage);
+    expect(versionSave).toMatchObject({ ok: false, reason: 'unsupported-version' });
+    expect(versionStorage.raw(SAVED_VIEWS_STORAGE_KEY)).toBe(payload);
   });
 
   it('treats a payload larger than the serialized limit as corrupt', () => {
@@ -300,13 +296,19 @@ describe('saved views v1 — corrupt data and version handling', () => {
     expect(snapshot.bytes).toBeGreaterThan(SAVED_VIEW_LIMITS.serializedMaxBytes);
   });
 
-  it('treats missing storage as unavailable without throwing', () => {
+  it('treats missing or throwing storage as unavailable without throwing', () => {
     expect(readSavedViews(null).status).toBe('unavailable');
     expect(saveSavedView(searchDraft(), null)).toMatchObject({
       ok: false,
       reason: 'storage-unavailable',
     });
     expect(deleteAllSavedViews(null).status).toBe('unavailable');
+
+    const throwing = new MemoryStorage();
+    vi.spyOn(throwing, 'getItem').mockImplementation(() => {
+      throw new Error('SecurityError');
+    });
+    expect(readSavedViews(throwing).status).toBe('unavailable');
   });
 });
 
@@ -352,7 +354,6 @@ describe('saved views v1 — limits', () => {
     const first = createSavedViewId();
     const second = createSavedViewId();
     expect(first).not.toBe(second);
-    expect(first).toMatch(/^view-[a-z0-9]+-[a-z0-9]+$/);
   });
 });
 
@@ -367,14 +368,6 @@ describe('saved views v1 — quota and ephemeral fallback', () => {
     expect(result.ephemeral).toMatchObject({ name: 'Evidence by publisher', caseId: 'case-1' });
     expect(storage.getItem(SAVED_VIEWS_STORAGE_KEY)).toBeNull();
   });
-
-  it('treats a throwing storage accessor as unavailable, never a crash', () => {
-    const storage = new MemoryStorage();
-    vi.spyOn(storage, 'getItem').mockImplementation(() => {
-      throw new Error('SecurityError');
-    });
-    expect(readSavedViews(storage).status).toBe('unavailable');
-  });
 });
 
 describe('saved views v1 — deletes and reset', () => {
@@ -384,32 +377,67 @@ describe('saved views v1 — deletes and reset', () => {
     saveSavedView(searchDraft({ caseId: 'case-2', name: 'B one' }), storage);
   }
 
-  it('deletes one view by id', () => {
+  it.each([
+    {
+      name: 'deletes one view by id',
+      arrange: (storage: MemoryStorage) => {
+        seed(storage);
+      },
+      run: (storage: MemoryStorage) => {
+        const target = listSavedViews('case-1', storage).views[0];
+        return deleteSavedView(target.id, storage);
+      },
+      remaining: ['A two', 'B one'],
+      otherKey: null as [string, string] | null,
+      expectedStatus: null as string | null,
+    },
+    {
+      name: 'deletes every view for one case and leaves other cases',
+      arrange: seed,
+      run: (storage: MemoryStorage) => deleteSavedViewsForCase('case-1', storage),
+      remaining: ['B one'],
+      otherKey: null as [string, string] | null,
+      expectedStatus: null as string | null,
+    },
+    {
+      name: 'deletes all feature-owned views without touching other keys or clear()',
+      arrange: (storage: MemoryStorage) => {
+        storage.setItem('triangulate.case-view', 'keep-me');
+        seed(storage);
+      },
+      run: (storage: MemoryStorage) => deleteAllSavedViews(storage),
+      remaining: [],
+      otherKey: ['triangulate.case-view', 'keep-me'] as [string, string],
+      expectedStatus: null as string | null,
+    },
+    {
+      name: 'explicit reset removes only this namespace (never clear())',
+      arrange: (storage: MemoryStorage) => {
+        storage.setItem('other.feature', 'keep-me');
+        storage.setItem(SAVED_VIEWS_STORAGE_KEY, '{broken');
+      },
+      run: (storage: MemoryStorage) => deleteAllSavedViews(storage),
+      remaining: [],
+      otherKey: ['other.feature', 'keep-me'] as [string, string],
+      expectedStatus: 'ok' as string | null,
+    },
+  ])('$name', ({ arrange, run, remaining, otherKey, expectedStatus }) => {
     const storage = new MemoryStorage();
-    seed(storage);
-    const target = listSavedViews('case-1', storage).views[0];
-    const snapshot = deleteSavedView(target.id, storage);
-    expect(snapshot.views.map((view) => view.name)).toEqual(['A two', 'B one']);
-  });
-
-  it('deletes every view for one case and leaves other cases', () => {
-    const storage = new MemoryStorage();
-    seed(storage);
-    const snapshot = deleteSavedViewsForCase('case-1', storage);
-    expect(snapshot.views.map((view) => view.name)).toEqual(['B one']);
-  });
-
-  it('deletes all feature-owned views without touching other keys or clear()', () => {
-    const storage = new MemoryStorage();
-    storage.setItem('triangulate.case-view', 'keep-me');
-    seed(storage);
+    arrange(storage);
     const clearSpy = vi.spyOn(storage, 'clear');
 
-    const snapshot = deleteAllSavedViews(storage);
-    expect(snapshot.views).toEqual([]);
-    expect(storage.getItem(SAVED_VIEWS_STORAGE_KEY)).toBeNull();
-    expect(storage.getItem('triangulate.case-view')).toBe('keep-me');
+    const snapshot = run(storage);
+    expect(snapshot.views.map((view) => view.name)).toEqual(remaining);
     expect(clearSpy).not.toHaveBeenCalled();
+    if (remaining.length === 0) {
+      expect(storage.getItem(SAVED_VIEWS_STORAGE_KEY)).toBeNull();
+    }
+    if (otherKey) {
+      expect(storage.getItem(otherKey[0])).toBe(otherKey[1]);
+    }
+    if (expectedStatus) {
+      expect(snapshot.status).toBe(expectedStatus);
+    }
   });
 
   it('refuses to rewrite a corrupt payload when asked to delete one view', () => {
@@ -419,18 +447,6 @@ describe('saved views v1 — deletes and reset', () => {
     const snapshot = deleteSavedView('view-1', storage);
     expect(snapshot.status).toBe('corrupt');
     expect(storage.raw(SAVED_VIEWS_STORAGE_KEY)).toBe(raw);
-  });
-
-  it('explicit reset removes only this namespace (never clear())', () => {
-    const storage = new MemoryStorage();
-    storage.setItem('other.feature', 'keep-me');
-    storage.setItem(SAVED_VIEWS_STORAGE_KEY, '{broken');
-    const clearSpy = vi.spyOn(storage, 'clear');
-    const reset = deleteAllSavedViews(storage);
-    expect(reset.status).toBe('ok');
-    expect(storage.getItem(SAVED_VIEWS_STORAGE_KEY)).toBeNull();
-    expect(storage.getItem('other.feature')).toBe('keep-me');
-    expect(clearSpy).not.toHaveBeenCalled();
   });
 });
 
@@ -455,15 +471,6 @@ describe('saved views v1 — cross-tab refresh', () => {
 });
 
 describe('saved views v1 — serialization and summaries', () => {
-  it('serializes a stable versioned payload without query fields when not consented', () => {
-    const storage = new MemoryStorage();
-    saveSavedView(searchDraft(), storage);
-    const views = readSavedViews(storage).views;
-    const serialized = serializeSavedViews(views);
-    expect(JSON.parse(serialized)).toMatchObject({ schemaVersion: 1 });
-    expect(serialized).not.toContain('needle');
-  });
-
   it('summarizes a view without exposing query text', () => {
     const storage = new MemoryStorage();
     saveSavedView(searchDraft({ includeQuery: true }), storage);

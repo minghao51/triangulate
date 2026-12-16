@@ -35,6 +35,7 @@ The active documentation tree is organized by purpose instead of by date.
 
 - [Application audit remediation specification](plans/20261204-application-audit-remediation-specification.md): proposed pickup order and nine agent handoffs for pipeline, web, release verification, and the separate shared-deployment decision.
 - [Rerun scope contract (A05)](architecture/20261204-rerun-scope-contract.md): implemented-unverified resume/replay/recompute intent, stage selection, checkpoint-lineage and article-scope proof rules, and the additive run-metadata keys frozen for A06.
+- [Test suite audit (2026-12-08)](plans/20261208-test-suite-audit.md): two-pass audit and reduction of the Python and frontend suites — baseline coverage, verdict tallies, residual gaps and rules.
 
 ## Active Docs
 

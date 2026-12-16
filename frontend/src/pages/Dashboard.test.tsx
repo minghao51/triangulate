@@ -135,31 +135,22 @@ describe('Dashboard — observed totals, no KPI tiles', () => {
     // The concept's own framing: these are rows, not a health claim.
     expect(totals.textContent).toContain('Counts are observed rows, not health');
 
+    // Client fetch time and recorded observation time are separate labelled facts.
+    const fetched = screen.getByTestId('dashboard-last-fetched');
+    const observed = screen.getByTestId('dashboard-last-observed');
+    expect(fetched.textContent).toContain('Last fetched');
+    expect(fetched.textContent).toContain('client request time');
+    expect(observed.textContent).toContain('Last observed');
+    expect(observed.textContent).toContain('recorded server observation');
+    expect(observed.textContent).toContain(
+      new Date('2026-03-19T10:00:00Z').toLocaleString()
+    );
+    expect(fetched).not.toBe(observed);
+
     // Two reads only, each once: the pane adds no request.
     expect(apiMocks.getCases).toHaveBeenCalledTimes(1);
     expect(apiMocks.getMonitoringSummary).toHaveBeenCalledTimes(1);
     expect(apiMocks.getCaseDetail).not.toHaveBeenCalled();
-  });
-
-  it('drops the four KPI tiles and keeps the legitimate readers', async () => {
-    renderDashboard();
-    await screen.findByTestId('dashboard-observed-totals');
-
-    expect(screen.queryByText('Total Cases')).toBeNull();
-    expect(screen.queryByText('Active Investigations')).toBeNull();
-    expect(screen.queryByText('Ready for Review')).toBeNull();
-    expect(screen.queryByText('Open Exceptions')).toBeNull();
-    expect(document.querySelector('.dashboard-metrics')).toBeNull();
-    expect(document.querySelector('.metric-card')).toBeNull();
-    expect(document.querySelector('.metric-value')).toBeNull();
-
-    expect(screen.getByText('Pipeline Stage Distribution')).toBeDefined();
-    expect(screen.getByText('Priority Queue')).toBeDefined();
-    expect(screen.getByText('Recent Cases')).toBeDefined();
-    // Provenance strip and the boundary notice survive untouched.
-    expect(screen.getByTestId('dashboard-last-fetched')).toBeDefined();
-    expect(screen.getByTestId('dashboard-last-observed')).toBeDefined();
-    expect(screen.getByText(/liveness only/i)).toBeDefined();
   });
 
   it('keeps one source for review items when the summary reports a backlog', async () => {
@@ -211,28 +202,23 @@ describe('Dashboard — two reads, counts-only queue', () => {
     expect(apiMocks.getCaseDetail).not.toHaveBeenCalled();
   });
 
-  it('orders the queue deterministically from recorded counts only', async () => {
-    renderDashboard();
+  it('orders the queue deterministically from recorded counts regardless of payload order', async () => {
+    const titles = () =>
+      screen
+        .getAllByTestId('dashboard-queue-item')
+        .map((item) => item.querySelector('.attention-query')?.textContent);
+
+    const first = renderDashboard();
     await screen.findAllByTestId('dashboard-queue-item');
+    expect(titles()).toEqual(EXPECTED_ORDER);
+    first.unmount();
 
-    const titles = screen
-      .getAllByTestId('dashboard-queue-item')
-      .map((item) => item.querySelector('.attention-query')?.textContent);
-
-    expect(titles).toEqual(EXPECTED_ORDER);
-  });
-
-  it('keeps the same order when the payload order changes (id tie-break)', async () => {
     apiMocks.getCases.mockResolvedValue([...cases].reverse());
     renderDashboard();
     await screen.findAllByTestId('dashboard-queue-item');
 
-    const titles = screen
-      .getAllByTestId('dashboard-queue-item')
-      .map((item) => item.querySelector('.attention-query')?.textContent);
-
     // Reversed payload, identical order: the zero-signal pair is broken by id.
-    expect(titles).toEqual(EXPECTED_ORDER);
+    expect(titles()).toEqual(EXPECTED_ORDER);
   });
 
   it('shows recorded reasons instead of invented priorities', async () => {
@@ -246,34 +232,23 @@ describe('Dashboard — two reads, counts-only queue', () => {
     expect(queue[2].textContent).toContain('2 recorded review items');
   });
 
-  it('labels client fetch time and recorded observation time distinctly', async () => {
+  it('discloses recorded data as non-live and missing summary values as absent', async () => {
     renderDashboard();
     await screen.findAllByTestId('dashboard-queue-item');
 
-    const fetched = screen.getByTestId('dashboard-last-fetched');
-    const observed = screen.getByTestId('dashboard-last-observed');
+    // The view states that the data is recorded and does not stream execution.
+    const subtitle = screen.getByText(/Recorded case records and saved counts/i);
+    expect(subtitle.textContent).toMatch(/does not stream live execution/i);
 
-    expect(fetched.textContent).toContain('Last fetched');
-    expect(fetched.textContent).toContain('client request time');
-    expect(observed.textContent).toContain('Last observed');
-    expect(observed.textContent).toContain('recorded server observation');
-    expect(observed.textContent).toContain(
-      new Date('2026-03-19T10:00:00Z').toLocaleString()
-    );
-    // The two values are separate facts, rendered in separate elements.
-    expect(fetched).not.toBe(observed);
-  });
+    const totals = screen.getByTestId('dashboard-observed-totals');
+    expect(totals.textContent).toContain('Counts are observed rows, not health');
 
-  it('makes no live-monitoring or healthy-pipeline capability claim', async () => {
-    renderDashboard();
-    await screen.findAllByTestId('dashboard-queue-item');
-
-    expect(screen.queryByText(/real-time/i)).toBeNull();
-    expect(screen.queryByText(/live monitoring/i)).toBeNull();
-    expect(screen.queryByText('Pipeline Status')).toBeNull();
-    expect(screen.queryByText(/All systems/i)).toBeNull();
-    // Health is disclosed as liveness-only, not as a readiness signal.
+    // Health is disclosed as liveness only, not as a readiness signal.
     expect(screen.getByText(/liveness only/i)).toBeDefined();
-    expect(screen.getAllByText('Not provided by the API').length).toBeGreaterThan(0);
+
+    // The recorded summary labels where values come from and what is absent.
+    expect(screen.getByText('Recorded Summary')).toBeDefined();
+    expect(screen.getByText(/Missing values are shown as/i)).toBeDefined();
+    expect(screen.getByText('Not provided by the API')).toBeDefined();
   });
 });

@@ -11,14 +11,12 @@ parity for unknown case/run, wrong run, wrong artifact owner and missing bytes;
 symlinked files, an intermediate directory symlink, ``../`` traversal and
 cross-run escapes; the 50 MiB ``413 too_large`` cap; redacted permission/OS
 errors; no descriptor leak across rejected reads; a before/after output-tree
-hash proving a mixed GET batch writes nothing; and a source-level check that the
-reader module contains no directory-creating helper, no write-mode ``open`` and
-no import of writer helpers.
+hash proving a mixed GET batch writes nothing; and a TOCTOU swap test proving
+a component linked after the containment check is refused.
 """
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import json
 import os
@@ -419,18 +417,20 @@ def test_checksum_kind_is_honest(client: TestClient):
     assert by_type["report_markdown"]["recordedChecksum"] is not None
 
 
-def test_mismatched_recorded_checksum_is_unknown(client: TestClient):
-    update_artifact(ARTIFACT_IDS["report_json"], checksum="0" * 64)
+@pytest.mark.parametrize(
+    ("artifact_key", "recorded"),
+    [
+        pytest.param("report_json", "0" * 64, id="mismatched"),
+        pytest.param("execution_manifest", None, id="null"),
+    ],
+)
+def test_unverifiable_recorded_checksum_is_unknown(
+    client: TestClient, artifact_key: str, recorded: str | None
+):
+    update_artifact(ARTIFACT_IDS[artifact_key], checksum=recorded)
     by_type = {item["type"]: item for item in client.get(list_url()).json()}
-    assert by_type["report_json"]["checksumKind"] == "unknown"
-    assert by_type["report_json"]["recordedChecksum"] == "0" * 64
-
-
-def test_null_recorded_checksum_is_unknown(client: TestClient):
-    update_artifact(ARTIFACT_IDS["execution_manifest"], checksum=None)
-    by_type = {item["type"]: item for item in client.get(list_url()).json()}
-    assert by_type["execution_manifest"]["checksumKind"] == "unknown"
-    assert by_type["execution_manifest"]["recordedChecksum"] is None
+    assert by_type[artifact_key]["checksumKind"] == "unknown"
+    assert by_type[artifact_key]["recordedChecksum"] == recorded
 
 
 def test_existing_run_without_published_artifacts_is_empty_list(client: TestClient):
@@ -462,30 +462,26 @@ def test_failed_run_lists_nothing(client: TestClient):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "case_id,run_id",
-    [
+def test_unknown_cross_case_and_wrong_run_resources_are_uniform_404(
+    client: TestClient,
+):
+    for case_id, run_id in [
         (CASE_ID, "run-f19-unknown"),
         (OTHER_CASE_ID, RUN_ID),
         ("case-f19-unknown", RUN_ID),
-    ],
-)
-def test_unknown_case_or_run_is_uniform_404(
-    client: TestClient, case_id: str, run_id: str
-):
-    list_response = client.get(list_url(case_id, run_id))
-    download_response = client.get(
-        download_url(ARTIFACT_IDS["report_markdown"], case_id=case_id, run_id=run_id)
-    )
-    assert list_response.status_code == 404, list_response.text
-    assert download_response.status_code == 404, download_response.text
-    assert list_response.json() == {"detail": ARTIFACT_NOT_FOUND_DETAIL}
-    assert download_response.json() == {"detail": ARTIFACT_NOT_FOUND_DETAIL}
+    ]:
+        list_response = client.get(list_url(case_id, run_id))
+        download_response = client.get(
+            download_url(
+                ARTIFACT_IDS["report_markdown"], case_id=case_id, run_id=run_id
+            )
+        )
+        assert list_response.status_code == 404, list_response.text
+        assert download_response.status_code == 404, download_response.text
+        assert list_response.json() == {"detail": ARTIFACT_NOT_FOUND_DETAIL}
+        assert download_response.json() == {"detail": ARTIFACT_NOT_FOUND_DETAIL}
 
-
-@pytest.mark.parametrize(
-    "case_id,run_id,artifact_id",
-    [
+    for case_id, run_id, artifact_id in [
         # The artifact belongs to a different run of the same case.
         (CASE_ID, OTHER_RUN_ID, ARTIFACT_IDS["report_markdown"]),
         # The artifact belongs to another case.
@@ -496,19 +492,15 @@ def test_unknown_case_or_run_is_uniform_404(
         (CASE_ID, FAILED_RUN_ID, FAILED_ARTIFACT_ID),
         # Unknown artifact id.
         (CASE_ID, RUN_ID, "artifact-f19-unknown"),
-    ],
-)
-def test_wrong_run_or_owner_artifact_is_uniform_404(
-    client: TestClient, case_id: str, run_id: str, artifact_id: str
-):
-    response = client.get(download_url(artifact_id, case_id=case_id, run_id=run_id))
-    assert response.status_code == 404, response.text
-    assert response.json() == {"detail": ARTIFACT_NOT_FOUND_DETAIL}
+    ]:
+        response = client.get(
+            download_url(artifact_id, case_id=case_id, run_id=run_id)
+        )
+        assert response.status_code == 404, response.text
+        assert response.json() == {"detail": ARTIFACT_NOT_FOUND_DETAIL}
 
-
-def test_artifact_wrong_case_id_is_404_but_other_artifacts_still_work(
-    client: TestClient,
-):
+    # A stored artifact whose case_id does not match is hidden, while its
+    # siblings keep working and listing hides only the mismatched row.
     update_artifact(ARTIFACT_IDS["report_markdown"], case_id=OTHER_CASE_ID)
     response = client.get(download_url(ARTIFACT_IDS["report_markdown"]))
     assert response.status_code == 404
@@ -545,69 +537,63 @@ def test_unknown_artifact_type_is_not_served(client: TestClient):
 # ---------------------------------------------------------------------------
 
 
-def test_symlinked_file_is_rejected(client: TestClient, workspace: Path, tmp_path):
-    outside = tmp_path / "outside-secret.md"
-    outside.write_bytes(b"# secret that must never be served\n")
-    target = run_directory(workspace) / "topic_report.md"
-    target.unlink()
-    target.symlink_to(outside)
-
-    response = client.get(download_url(ARTIFACT_IDS["report_markdown"]))
-    assert response.status_code == 404, response.text
-    assert response.json() == {"detail": ARTIFACT_NOT_FOUND_DETAIL}
-    assert b"secret that must never be served" not in response.content
-
-
-def test_symlinked_run_component_is_rejected(client: TestClient, workspace: Path, tmp_path):
-    real = run_directory(workspace)
-    escaped = tmp_path / "escaped-run"
-    real.rename(escaped)
-    real.symlink_to(escaped, target_is_directory=True)
-
-    response = client.get(download_url(ARTIFACT_IDS["report_json"]))
-    assert response.status_code == 404, response.text
-    assert response.json() == {"detail": ARTIFACT_NOT_FOUND_DETAIL}
-
-
-@pytest.mark.parametrize("artifact_type", sorted(ARTIFACT_IDS))
-def test_intermediate_directory_symlink_is_rejected(
-    client: TestClient, workspace: Path, tmp_path: Path, artifact_type: str
+@pytest.mark.parametrize(
+    ("scenario", "artifact_type"),
+    [
+        pytest.param("outside_file", "report_markdown", id="file-symlink"),
+        pytest.param("run_component", "report_json", id="run-symlink"),
+        *[
+            pytest.param("intermediate_dir", artifact_type, id=f"intermediate-{artifact_type}")
+            for artifact_type in sorted(ARTIFACT_IDS)
+        ],
+        *[
+            pytest.param("final_component", artifact_type, id=f"final-{artifact_type}")
+            for artifact_type in sorted(ARTIFACT_IDS)
+        ],
+    ],
+)
+def test_symlink_escapes_are_rejected(
+    client: TestClient,
+    workspace: Path,
+    tmp_path: Path,
+    scenario: str,
+    artifact_type: str,
 ):
-    """A symlink swapped in *between* the root and the file is refused.
-
-    The link target is a directory that stays inside the container (and inside
-    the disposable test tree) and holds the very bytes requested, so only an
-    open-time ``O_NOFOLLOW`` walk can reject this: a lexical check would have
-    passed and a plain ``open`` would have followed the link.
-    """
-    case_dir = workspace / "cases" / CASE_SLUG
-    relocated = tmp_path / "relocated-runs"
-    (case_dir / "runs").rename(relocated)
-    (case_dir / "runs").symlink_to(relocated, target_is_directory=True)
-    served_copy = relocated / RUN_ID / ARTIFACT_FILENAMES[artifact_type]
-    assert served_copy.read_bytes() == FILE_BYTES[artifact_type]
+    """Any symlink below the case root is refused, never followed."""
+    run_dir = run_directory(workspace)
+    forbidden_bytes = b""
+    if scenario == "outside_file":
+        outside = tmp_path / "outside-secret.md"
+        outside.write_bytes(b"# secret that must never be served\n")
+        target = run_dir / ARTIFACT_FILENAMES[artifact_type]
+        target.unlink()
+        target.symlink_to(outside)
+        forbidden_bytes = b"secret that must never be served"
+    elif scenario == "run_component":
+        escaped = tmp_path / "escaped-run"
+        run_dir.rename(escaped)
+        run_dir.symlink_to(escaped, target_is_directory=True)
+    elif scenario == "intermediate_dir":
+        case_dir = workspace / "cases" / CASE_SLUG
+        relocated = tmp_path / "relocated-runs"
+        (case_dir / "runs").rename(relocated)
+        (case_dir / "runs").symlink_to(relocated, target_is_directory=True)
+        served_copy = relocated / RUN_ID / ARTIFACT_FILENAMES[artifact_type]
+        assert served_copy.read_bytes() == FILE_BYTES[artifact_type]
+    else:
+        target = run_dir / ARTIFACT_FILENAMES[artifact_type]
+        decoy = run_dir / "decoy.bin"
+        decoy.write_bytes(b"decoy bytes that must never be served\n")
+        target.unlink()
+        target.symlink_to(decoy)
+        forbidden_bytes = b"decoy bytes"
 
     response = client.get(download_url(ARTIFACT_IDS[artifact_type]))
     assert response.status_code == 404, response.text
     assert response.json() == {"detail": ARTIFACT_NOT_FOUND_DETAIL}
+    if forbidden_bytes:
+        assert forbidden_bytes not in response.content
     assert response.content != FILE_BYTES[artifact_type]
-
-
-@pytest.mark.parametrize("artifact_type", sorted(ARTIFACT_IDS))
-def test_final_component_symlink_inside_container_is_rejected(
-    client: TestClient, workspace: Path, artifact_type: str
-):
-    """A final-component link to an in-container regular file is refused."""
-    target = run_directory(workspace) / ARTIFACT_FILENAMES[artifact_type]
-    decoy = run_directory(workspace) / "decoy.bin"
-    decoy.write_bytes(b"decoy bytes that must never be served\n")
-    target.unlink()
-    target.symlink_to(decoy)
-
-    response = client.get(download_url(ARTIFACT_IDS[artifact_type]))
-    assert response.status_code == 404, response.text
-    assert response.json() == {"detail": ARTIFACT_NOT_FOUND_DETAIL}
-    assert b"decoy bytes" not in response.content
 
 
 @pytest.mark.parametrize("mutation", ["parent_traversal", "cross_run", "other_name"])
@@ -830,81 +816,50 @@ def test_mixed_get_batch_leaves_output_tree_unchanged(
     assert after == before
 
 
-READER_PATH = Path(artifact_reader.__file__)
-READER_SOURCE = READER_PATH.read_text(encoding="utf-8")
+def test_component_swapped_to_symlink_after_containment_check_is_refused(
+    workspace: Path, tmp_path: Path, monkeypatch
+):
+    """A race swap between the lexical check and the open is refused.
 
-
-def test_reader_source_has_no_directory_or_file_creators():
-    for forbidden in ("mkdir", "makedirs", "touch", "write_bytes", "write_text"):
-        assert forbidden not in READER_SOURCE, forbidden
-    assert "rmtree" not in READER_SOURCE
-    assert "unlink" not in READER_SOURCE
-
-
-def test_reader_source_has_no_write_mode_open():
-    """No ``open``/``fdopen`` call may pass a writable mode string."""
-    tree = ast.parse(READER_SOURCE)
-    calls = 0
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        name = func.attr if isinstance(func, ast.Attribute) else (
-            func.id if isinstance(func, ast.Name) else ""
-        )
-        if name not in {"open", "fdopen"}:
-            continue
-        calls += 1
-        for argument in node.args:
-            if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
-                assert not any(flag in argument.value for flag in "wax+"), (
-                    argument.value
-                )
-        for keyword in node.keywords:
-            if isinstance(keyword.value, ast.Constant) and isinstance(
-                keyword.value.value, str
-            ):
-                assert not any(flag in keyword.value.value for flag in "wax+"), (
-                    keyword.value.value
-                )
-    # The reader must still open its own descriptor read-only.
-    assert calls >= 1
-
-
-def test_reader_source_does_not_import_writer_helpers():
-    tree = ast.parse(READER_SOURCE)
-    imported_modules: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module:
-            imported_modules.append(node.module)
-        elif isinstance(node, ast.Import):
-            imported_modules.extend(alias.name for alias in node.names)
-
-    assert not any(
-        module.startswith("src.cases.service") for module in imported_modules
-    ), imported_modules
-    for helper in (
-        "_publish_successful_run",
-        "_write_report_bundle",
-        "_run_report_dir",
-        "_assert_report_path_contained",
-        "CaseRunContext",
-    ):
-        assert helper not in READER_SOURCE, helper
-
-
-def test_reader_walks_components_relative_to_open_descriptors():
-    """The symlink guard must be the open itself, not a lexical pre-check.
-
-    A lexical ``is_symlink`` walk still passes the behavioural tests above (a
-    statically planted link is caught either way) yet leaves the
-    check-then-open window open, so assert the descriptor-relative walk -- the
-    portable ``openat`` semantics -- is what the reader really uses.
+    The reader resolves the containment check before opening anything. Here the
+    ``runs`` component is swapped to a symlink pointing at attacker bytes after
+    that check: the openat walk must refuse it via ``O_NOFOLLOW`` instead of
+    following the link and serving the attacker's file.
     """
-    assert "dir_fd=" in READER_SOURCE
-    assert "os.O_NOFOLLOW" in READER_SOURCE
-    assert "os.O_DIRECTORY" in READER_SOURCE
-    assert "is_symlink" not in READER_SOURCE
+    case_dir = workspace / "cases" / CASE_SLUG
+    runs = case_dir / "runs"
+    attacker_root = tmp_path / "attacker"
+    attacker_run = attacker_root / RUN_ID
+    attacker_run.mkdir(parents=True)
+    (attacker_run / "topic_report.md").write_bytes(b"attacker swap bytes")
+
+    real_os_open = os.open
+    swapped = False
+
+    def swapping_open(path, flags, *args, **kwargs):
+        nonlocal swapped
+        if not swapped and path == "runs" and kwargs.get("dir_fd") is not None:
+            swapped = True
+            assert flags & os.O_NOFOLLOW
+            assert flags & os.O_DIRECTORY
+            runs.rename(case_dir / "runs-original")
+            runs.symlink_to(attacker_root, target_is_directory=True)
+        return real_os_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(artifact_reader.os, "open", swapping_open)
+    session = db_session()
+    try:
+        with pytest.raises(artifact_reader.ArtifactNotFound):
+            artifact_reader.read_run_artifact(
+                session,
+                case_id=CASE_ID,
+                run_id=RUN_ID,
+                artifact_id=ARTIFACT_IDS["report_markdown"],
+                output_root=workspace,
+            )
+    finally:
+        session.close()
+    assert swapped is True
 
 
 # ---------------------------------------------------------------------------

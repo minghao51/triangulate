@@ -6,6 +6,7 @@ from __future__ import annotations
 from sqlalchemy import create_engine, inspect, text
 
 from src.runtime import build_case_service
+from src.storage.migrations import MIGRATIONS
 
 
 def test_build_case_service_runs_migrations(tmp_path, monkeypatch):
@@ -40,4 +41,4 @@ def test_build_case_service_runs_migrations(tmp_path, monkeypatch):
             text("SELECT MAX(version) FROM _migrations")
         ).scalar()
 
-    assert current_version == 15
+    assert current_version == max(migration.version for migration in MIGRATIONS)

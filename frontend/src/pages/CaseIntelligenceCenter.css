@@ -265,9 +265,11 @@
 .case-nav-group {
   display: flex;
   flex-direction: row;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.25rem;
   min-width: 0;
+  max-width: 100%;
 }
 
 .case-nav-group-title {
@@ -511,27 +513,22 @@
     grid-template-columns: 1fr;
   }
 
-  /* One scrolling row: the sixteen destinations never stack into rows again.
-     Every link is still in the DOM in group order and reachable by Tab, which
-     scrolls the strip to the focused link. */
+  /* Wrap like the wide layout instead of a horizontal scroll strip: a scrolling
+     strip pushed destinations past the viewport edge (clipped by the shell)
+     even though the document itself did not overflow. */
   .case-nav-groups {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    overflow-y: hidden;
-    scrollbar-width: none;
+    flex-wrap: wrap;
     padding: 0.1875rem 0.25rem;
   }
 
-  .case-nav-groups::-webkit-scrollbar {
-    height: 0;
-  }
-
   .case-nav-group {
-    flex: 0 0 auto;
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    max-width: 100%;
   }
 
   .case-nav-list {
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
   }
 
   .case-nav-group-title {

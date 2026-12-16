@@ -116,52 +116,88 @@ def test_rss_healthy_empty_feed_is_success_empty():
     assert outcome.bozo is False
 
 
-def test_rss_timeout_is_failure_not_empty_success():
-    with patch(
-        "src.ingester.rss.feedparser.parse",
-        side_effect=TimeoutException("timed out"),
-    ):
-        outcome = RSSFeed(FEED_URL).fetch_with_outcome()
+@pytest.mark.parametrize(
+    (
+        "feed",
+        "parse_error",
+        "expected_status",
+        "expected_reason",
+        "expected_http_status",
+        "expected_error_fragment",
+        "expected_attempted",
+        "expected_succeeded",
+    ),
+    [
+        (
+            None,
+            TimeoutException("timed out"),
+            "failed",
+            "timeout",
+            None,
+            None,
+            True,
+            False,
+        ),
+        (
+            None,
+            RuntimeError("connection reset"),
+            "failed",
+            "transport_error",
+            None,
+            "connection reset",
+            True,
+            False,
+        ),
+        (
+            fake_feed(entries=[entry()], status=500),
+            None,
+            "failed",
+            "http_500",
+            500,
+            None,
+            True,
+            False,
+        ),
+        (
+            fake_feed(entries=[], status=304),
+            None,
+            "skipped",
+            "http_not_modified",
+            304,
+            None,
+            True,
+            False,
+        ),
+    ],
+)
+def test_rss_failure_classes_never_masquerade_as_success(
+    feed,
+    parse_error,
+    expected_status,
+    expected_reason,
+    expected_http_status,
+    expected_error_fragment,
+    expected_attempted,
+    expected_succeeded,
+):
+    if parse_error is not None:
+        with patch("src.ingester.rss.feedparser.parse", side_effect=parse_error):
+            outcome = RSSFeed(FEED_URL).fetch_with_outcome()
+    else:
+        outcome = _rss_outcome(feed)
 
-    assert outcome.status == "failed"
-    assert outcome.succeeded is False
-    assert outcome.attempted is True
-    assert outcome.reason == "timeout"
+    assert outcome.status == expected_status
+    assert outcome.reason == expected_reason
+    assert outcome.attempted is expected_attempted
+    assert outcome.succeeded is expected_succeeded
     assert outcome.articles == []
-
-
-def test_rss_transport_error_is_failure():
-    with patch(
-        "src.ingester.rss.feedparser.parse",
-        side_effect=RuntimeError("connection reset"),
-    ):
-        outcome = RSSFeed(FEED_URL).fetch_with_outcome()
-
-    assert outcome.status == "failed"
-    assert outcome.reason == "transport_error"
-    assert "connection reset" in (outcome.error or "")
-
-
-def test_rss_http_error_cannot_be_success_even_with_entries():
-    outcome = _rss_outcome(fake_feed(entries=[entry()], status=500))
-
-    assert outcome.status == "failed"
-    assert outcome.reason == "http_500"
-    assert outcome.http_status == 500
-    assert outcome.articles == []
-    assert outcome.succeeded is False
-
-
-def test_rss_not_modified_cannot_fake_fresh_success():
-    outcome = _rss_outcome(fake_feed(entries=[], status=304))
-
-    assert outcome.status == "skipped"
-    assert outcome.attempted is True
-    assert outcome.succeeded is False
-    assert outcome.reason == "http_not_modified"
-
-    summary = describe_source_outcomes([outcome.to_dict()])
-    assert summary["coverage"] != "complete_requested_scope"
+    if expected_http_status is not None:
+        assert outcome.http_status == expected_http_status
+    if expected_error_fragment is not None:
+        assert expected_error_fragment in (outcome.error or "")
+    if expected_status == "skipped":
+        summary = describe_source_outcomes([outcome.to_dict()])
+        assert summary["coverage"] != "complete_requested_scope"
 
 
 def test_rss_bozo_with_recovered_entries_stays_usable_and_disclosed():
@@ -198,19 +234,6 @@ def test_rss_all_entries_unparseable_is_failure_not_healthy_empty():
     assert outcome.entries_seen == 1
     assert outcome.entries_parsed == 0
     assert outcome.succeeded is False
-
-
-def test_rss_legacy_fetch_wrapper_returns_lists():
-    with (
-        patch("src.ingester.rss.feedparser.parse", return_value=fake_feed(entries=[entry()])),
-        patch.object(RSSFeed, "_fetch_full_article", return_value=""),
-    ):
-        assert [a["title"] for a in RSSFeed(FEED_URL).fetch()] == ["Test Article"]
-
-    with patch(
-        "src.ingester.rss.feedparser.parse", side_effect=RuntimeError("boom")
-    ):
-        assert RSSFeed(FEED_URL).fetch() == []
 
 
 def test_content_fetcher_remains_list_compatible_and_skips_failed_updates(tmp_path):
@@ -277,8 +300,21 @@ def _outcome_for(url: str, outcome: FeedAcquisitionOutcome) -> MagicMock:
     return mocked
 
 
+async def _public_topic_fetch(fetcher, sources):
+    fetcher._load_sources = lambda _conflict: sources  # type: ignore[method-assign]
+    fetcher.analyzer.detect_conflict = AsyncMock(return_value="conflict")
+    fetcher.analyzer.generate_search_queries = AsyncMock(return_value=["q"])
+    fetcher.analyzer.prioritize_sources = AsyncMock(return_value=sources)
+    fetcher._score_articles = AsyncMock(
+        side_effect=lambda articles, *_args, **_kwargs: list(articles)
+    )  # type: ignore[method-assign]
+    return await fetcher.fetch_articles_by_topic(
+        query="topic", conflict="conflict", max_articles=10
+    )
+
+
 @pytest.mark.asyncio
-async def test_topic_partial_outcome_preserves_articles_and_counts():
+async def test_topic_rss_outcomes_and_coverage_through_public_api():
     fetcher = TopicFetcher({"ai": {"model": "test"}})
     good = FeedAcquisitionOutcome(
         source_url=FEED_URL,
@@ -292,10 +328,10 @@ async def test_topic_partial_outcome_preserves_articles_and_counts():
 
     with patch("src.ingester.topic_fetcher.RSSFeed") as feed_cls:
         feed_cls.side_effect = lambda url: _outcome_for(url, good)
-        result = await fetcher._fetch_from_sources(sources, 10)
+        result = await _public_topic_fetch(fetcher, sources)
 
     assert [a["title"] for a in result["articles"]] == ["A"]
-    assert len(result["exceptions"]) == 1
+    assert len(result["fetch_exceptions"]) == 1
     assert result["acquisition_coverage"] == "partial"
     counts = result["acquisition_counts"]
     assert counts["requested"] == 2
@@ -309,9 +345,6 @@ async def test_topic_partial_outcome_preserves_articles_and_counts():
     assert outcomes["Bad"]["status"] == "failed"
     assert outcomes["Bad"]["reason"] == "timeout"
 
-
-@pytest.mark.asyncio
-async def test_topic_all_failed_has_no_sources_used():
     fetcher = TopicFetcher({"ai": {"model": "test"}})
     failed = MagicMock()
     failed.fetch_with_outcome.return_value = FeedAcquisitionOutcome(
@@ -320,28 +353,29 @@ async def test_topic_all_failed_has_no_sources_used():
     )
 
     with patch("src.ingester.topic_fetcher.RSSFeed", return_value=failed):
-        result = await fetcher._fetch_from_sources(
-            [_plan_source("A"), _plan_source("B")], 10
+        failed_result = await _public_topic_fetch(
+            fetcher, [_plan_source("A"), _plan_source("B")]
         )
 
-    assert result["articles"] == []
-    assert result["acquisition_coverage"] == "failed"
-    assert result["acquisition_counts"]["failed"] == 2
-    assert len(result["exceptions"]) == 2
+    assert failed_result["articles"] == []
+    assert failed_result["sources_used"] == []
+    assert failed_result["acquisition_coverage"] == "failed"
+    assert failed_result["acquisition_counts"]["failed"] == 2
+    assert len(failed_result["fetch_exceptions"]) == 2
 
 
 @pytest.mark.asyncio
-async def test_topic_manual_and_social_seeds_are_skipped_context():
+async def test_topic_seeds_and_validation_failures_through_public_api():
     fetcher = TopicFetcher({"ai": {"model": "test"}})
     plan = [
         _plan_source("Manual", url="https://manual.example/x", strategy="manual"),
         _plan_source("Social", url="https://social.example/y", strategy="social"),
     ]
 
-    result = await fetcher._fetch_from_sources(plan, 10)
+    result = await _public_topic_fetch(fetcher, plan)
 
     assert len(result["articles"]) == 2
-    assert result["exceptions"] == []
+    assert result["fetch_exceptions"] == []
     assert result["acquisition_coverage"] == "not_attempted"
     counts = result["acquisition_counts"]
     assert counts["attempted"] == 0
@@ -350,28 +384,25 @@ async def test_topic_manual_and_social_seeds_are_skipped_context():
     assert all(o["status"] == "skipped" for o in result["source_outcomes"])
     assert all(o["attempted"] is False for o in result["source_outcomes"])
 
-
-@pytest.mark.asyncio
-async def test_topic_missing_url_and_unsupported_strategy_fail_validation():
     fetcher = TopicFetcher({"ai": {"model": "test"}})
-    plan = [
+    invalid_plan = [
         _plan_source("NoUrl", url="", strategy="rss"),
         _plan_source("NoManualUrl", url="", strategy="manual"),
         _plan_source("Web", url="https://example.com/w", strategy="web"),
     ]
 
-    result = await fetcher._fetch_from_sources(plan, 10)
+    invalid_result = await _public_topic_fetch(fetcher, invalid_plan)
 
-    assert result["articles"] == []
-    assert len(result["exceptions"]) == 3
-    outcomes = {o["source_name"]: o for o in result["source_outcomes"]}
+    assert invalid_result["articles"] == []
+    assert len(invalid_result["fetch_exceptions"]) == 3
+    outcomes = {o["source_name"]: o for o in invalid_result["source_outcomes"]}
     assert outcomes["NoUrl"]["status"] == "failed"
     assert outcomes["NoUrl"]["reason"] == "missing_url"
     assert outcomes["NoUrl"]["attempted"] is False
     assert outcomes["NoManualUrl"]["status"] == "failed"
     assert outcomes["Web"]["status"] == "failed"
     assert outcomes["Web"]["reason"] == "unsupported_strategy"
-    assert result["acquisition_coverage"] == "failed"
+    assert invalid_result["acquisition_coverage"] == "failed"
 
 
 @pytest.mark.asyncio
@@ -426,28 +457,6 @@ async def test_topic_no_sources_is_not_attempted():
         exc["message"].startswith("No source pack available")
         for exc in result["fetch_exceptions"]
     )
-
-
-@pytest.mark.asyncio
-async def test_topic_legacy_fetch_result_is_unknown_not_success():
-    fetcher = TopicFetcher({"ai": {"model": "test"}})
-    fetcher._load_sources = lambda _conflict: [_plan_source("A")]  # type: ignore[method-assign]
-    fetcher.analyzer.detect_conflict = AsyncMock(return_value="conflict")
-    fetcher.analyzer.generate_search_queries = AsyncMock(return_value=["q"])
-    fetcher.analyzer.prioritize_sources = AsyncMock(return_value=[_plan_source("A")])
-    fetcher._score_articles = AsyncMock(return_value=[])  # type: ignore[method-assign]
-    fetcher._fetch_from_sources = AsyncMock(  # type: ignore[method-assign]
-        return_value={"articles": [], "exceptions": []}
-    )
-
-    result = await fetcher.fetch_articles_by_topic(
-        query="topic", conflict="conflict", max_articles=10
-    )
-
-    assert result["acquisition_observed"] is False
-    assert result["acquisition_coverage"] == "unknown"
-    assert result["source_outcomes"] == []
-    assert result["sources_used"] == []
 
 
 def test_describe_source_outcomes_coverage_rules():
@@ -597,14 +606,16 @@ def _session(tmp_path):
     return init_database(str(tmp_path / "triangulate.db")).get_session_sync()
 
 
-def _checkpoint(tmp_path, case_id: str):
+def _checkpoint(tmp_path, case_id: str) -> MonitorCheckpoint:
     session = _session(tmp_path)
     try:
-        return (
+        checkpoint = (
             session.query(MonitorCheckpoint)
             .filter(MonitorCheckpoint.case_id == case_id)
             .first()
         )
+        assert checkpoint is not None
+        return checkpoint
     finally:
         session.close()
 
@@ -638,6 +649,57 @@ async def test_complete_empty_scope_advances_checkpoint(tmp_path):
     assert checkpoint.last_successful_run_at is not None
     assert checkpoint.metadata_json["coverage"] == "complete_requested_scope"
     assert checkpoint.metadata_json["advanced_successful_checkpoint"] is True
+
+    # A genuine (mocked) TopicFetcher result flows end to end to the checkpoint.
+    e2e_service = _make_service(tmp_path)
+    fetcher = e2e_service.topic_fetcher
+    fetcher._load_sources = lambda _conflict: [_plan_source("Example")]  # type: ignore[method-assign]
+    fetcher.analyzer.detect_conflict = AsyncMock(return_value="ukraine_war")
+    fetcher.analyzer.generate_search_queries = AsyncMock(return_value=["alpha"])
+    fetcher.analyzer.prioritize_sources = AsyncMock(
+        return_value=[_plan_source("Example")]
+    )
+    fetcher._score_articles = AsyncMock(side_effect=lambda articles, *_a, **_k: list(articles))  # type: ignore[method-assign]
+
+    good_feed = MagicMock()
+    good_feed.fetch_with_outcome.return_value = FeedAcquisitionOutcome(
+        source_url=FEED_URL,
+        status="success_with_items",
+        attempted=True,
+        articles=[
+            {
+                "title": "Article A",
+                "link": "https://example.com/a",
+                "content": "Alpha and Beta disagree.",
+                "timestamp": datetime(2026, 3, 8, 12, 0, tzinfo=UTC).isoformat(),
+            }
+        ],
+    )
+
+    with patch("src.ingester.topic_fetcher.RSSFeed", return_value=good_feed):
+        e2e_case = await e2e_service.run_case(
+            query="End to end acquisition",
+            output_dir=tmp_path,
+            conflict="ukraine_war",
+            start_stage=CaseStageName.RETRIEVE,
+            automation_mode="blocked",
+        )
+
+    assert e2e_case.metadata_json["retrieval_coverage"] == "complete_requested_scope"
+    assert e2e_case.metadata_json["sources_used"] == ["Example"]
+    assert e2e_case.source_count == 1
+    e2e_checkpoint = _checkpoint(tmp_path, e2e_case.id)
+    assert e2e_checkpoint is not None
+    assert e2e_checkpoint.last_successful_run_at is not None
+    assert e2e_checkpoint.metadata_json["counts"]["success_with_items"] == 1
+
+    session = _session(tmp_path)
+    try:
+        stored = session.query(TopicCase).filter(TopicCase.id == e2e_case.id).first()
+        assert stored is not None
+        assert stored.article_count == 1
+    finally:
+        session.close()
 
 
 @pytest.mark.asyncio
@@ -729,6 +791,7 @@ async def test_all_failed_stops_pipeline_and_retains_diagnostics(tmp_path):
             .order_by(CaseStageRun.started_at.desc())
             .first()
         )
+        assert retrieve_run is not None
         assert retrieve_run.status == StageStatus.FAILED
         assert retrieve_run.error_message
 
@@ -743,14 +806,17 @@ async def test_all_failed_stops_pipeline_and_retains_diagnostics(tmp_path):
             .first()
         )
         assert artifact is not None
-        assert artifact.payload_json["acquisition_coverage"] == "failed"
-        assert artifact.payload_json["source_outcomes"][0]["status"] == "failed"
+        artifact_payload = artifact.payload_json
+        assert artifact_payload is not None
+        assert artifact_payload["acquisition_coverage"] == "failed"
+        assert artifact_payload["source_outcomes"][0]["status"] == "failed"
 
         checkpoint = (
             session.query(MonitorCheckpoint)
             .filter(MonitorCheckpoint.case_id == failed.id)
             .first()
         )
+        assert checkpoint is not None
         # Failure never advances the successful checkpoint time.
         assert checkpoint.last_successful_run_at == prior_success
         assert checkpoint.metadata_json["coverage"] == "failed"
@@ -827,58 +893,6 @@ async def test_not_attempted_and_unknown_retain_prior_success(tmp_path):
     assert checkpoint.metadata_json["advanced_successful_checkpoint"] is False
 
 
-@pytest.mark.asyncio
-async def test_topic_derived_result_advances_checkpoint_end_to_end(tmp_path, monkeypatch):
-    """A genuine (mocked) TopicFetcher result flows through to the checkpoint."""
-    service = _make_service(tmp_path)
-    fetcher = service.topic_fetcher
-    fetcher._load_sources = lambda _conflict: [_plan_source("Example")]  # type: ignore[method-assign]
-    fetcher.analyzer.detect_conflict = AsyncMock(return_value="ukraine_war")
-    fetcher.analyzer.generate_search_queries = AsyncMock(return_value=["alpha"])
-    fetcher.analyzer.prioritize_sources = AsyncMock(
-        return_value=[_plan_source("Example")]
-    )
-    fetcher._score_articles = AsyncMock(side_effect=lambda articles, *_a, **_k: list(articles))  # type: ignore[method-assign]
-
-    good_feed = MagicMock()
-    good_feed.fetch_with_outcome.return_value = FeedAcquisitionOutcome(
-        source_url=FEED_URL,
-        status="success_with_items",
-        attempted=True,
-        articles=[
-            {
-                "title": "Article A",
-                "link": "https://example.com/a",
-                "content": "Alpha and Beta disagree.",
-                "timestamp": datetime(2026, 3, 8, 12, 0, tzinfo=UTC).isoformat(),
-            }
-        ],
-    )
-
-    with patch("src.ingester.topic_fetcher.RSSFeed", return_value=good_feed):
-        case = await service.run_case(
-            query="End to end acquisition",
-            output_dir=tmp_path,
-            conflict="ukraine_war",
-            start_stage=CaseStageName.RETRIEVE,
-            automation_mode="blocked",
-        )
-
-    assert case.metadata_json["retrieval_coverage"] == "complete_requested_scope"
-    assert case.metadata_json["sources_used"] == ["Example"]
-    assert case.source_count == 1
-    checkpoint = _checkpoint(tmp_path, case.id)
-    assert checkpoint.last_successful_run_at is not None
-    assert checkpoint.metadata_json["counts"]["success_with_items"] == 1
-
-    session = _session(tmp_path)
-    try:
-        stored = session.query(TopicCase).filter(TopicCase.id == case.id).first()
-        assert stored.article_count == 1
-    finally:
-        session.close()
-
-
 # ---------------------------------------------------------------------------
 # B02 correction regressions (reviewer-identified gaps)
 # ---------------------------------------------------------------------------
@@ -886,7 +900,6 @@ async def test_topic_derived_result_advances_checkpoint_end_to_end(tmp_path, mon
 
 def test_real_parser_requires_recognised_feed_evidence():
     """Non-feed bodies are not healthy-empty feeds; real empty RSS/Atom are."""
-    classifier = RSSFeed("memory://feed")
     empty_rss = (
         b'<?xml version="1.0"?><rss version="2.0"><channel>'
         b"<title>Empty feed</title><link>https://example.com</link>"
@@ -899,8 +912,8 @@ def test_real_parser_requires_recognised_feed_evidence():
         b"<updated>2026-01-01T00:00:00Z</updated></feed>"
     )
 
-    rss_outcome = classifier._classify_feed(feedparser.parse(empty_rss), 10)
-    atom_outcome = classifier._classify_feed(feedparser.parse(empty_atom), 10)
+    rss_outcome = _rss_outcome(feedparser.parse(empty_rss))
+    atom_outcome = _rss_outcome(feedparser.parse(empty_atom))
     assert rss_outcome.status == "success_empty"
     assert (rss_outcome.feed_version or "").startswith("rss")
     assert atom_outcome.status == "success_empty"
@@ -911,23 +924,21 @@ def test_real_parser_requires_recognised_feed_evidence():
         b"<message>maintenance window</message>",
         b"<html><body><h1>Service unavailable</h1></body></html>",
     ):
-        outcome = classifier._classify_feed(feedparser.parse(payload), 10)
+        outcome = _rss_outcome(feedparser.parse(payload))
         assert outcome.status == "failed", payload
         assert outcome.reason in {"unrecognized_feed", "malformed_feed"}
         assert outcome.succeeded is False
 
 
 def test_bozo_recovered_and_mixed_parse_are_degraded_partial():
-    classifier = RSSFeed(FEED_URL)
-    recovered = classifier._classify_feed(
-        fake_feed(entries=[entry()], bozo=True, bozo_exception=Exception("bad encoding")),
-        10,
+    recovered = _rss_outcome(
+        fake_feed(entries=[entry()], bozo=True, bozo_exception=Exception("bad encoding"))
     )
     assert recovered.status == "success_with_items"
     assert recovered.degraded is True
     assert recovered.warning
 
-    mixed = classifier._classify_feed(fake_feed(entries=[entry(), _UnparseableEntry()]), 10)
+    mixed = _rss_outcome(fake_feed(entries=[entry(), _UnparseableEntry()]))
     assert mixed.status == "success_with_items"
     assert mixed.parse_failures == 1
     assert mixed.degraded is True
@@ -1058,15 +1069,18 @@ async def test_forged_summary_persisted_surfaces_are_canonical(tmp_path):
             .order_by(CaseArtifact.created_at.desc())
             .first()
         )
-        assert artifact.payload_json["acquisition_coverage"] == "failed"
-        assert artifact.payload_json["acquisition_counts"]["succeeded"] == 0
-        assert artifact.payload_json["sources_used"] == []
+        assert artifact is not None
+        artifact_payload = artifact.payload_json
+        assert artifact_payload is not None
+        assert artifact_payload["acquisition_coverage"] == "failed"
+        assert artifact_payload["acquisition_counts"]["succeeded"] == 0
+        assert artifact_payload["sources_used"] == []
         assert (
-            artifact.payload_json["reported_acquisition_summary"]["coverage"]
+            artifact_payload["reported_acquisition_summary"]["coverage"]
             == "complete_requested_scope"
         )
-        assert artifact.payload_json["reported_acquisition_summary"]["trusted"] is False
-        assert artifact.payload_json["reported_sources_used"] == ["Forged source"]
+        assert artifact_payload["reported_acquisition_summary"]["trusted"] is False
+        assert artifact_payload["reported_sources_used"] == ["Forged source"]
 
         retrieve_run = (
             session.query(CaseStageRun)
@@ -1077,6 +1091,7 @@ async def test_forged_summary_persisted_surfaces_are_canonical(tmp_path):
             .order_by(CaseStageRun.started_at.desc())
             .first()
         )
+        assert retrieve_run is not None
         # Stage metrics are built from the same canonicalized result.
         assert retrieve_run.metrics_json["acquisition_coverage"] == "failed"
 
@@ -1085,6 +1100,7 @@ async def test_forged_summary_persisted_surfaces_are_canonical(tmp_path):
             .filter(MonitorCheckpoint.case_id == case.id)
             .first()
         )
+        assert checkpoint is not None
         assert checkpoint.metadata_json["coverage"] == "failed"
         assert checkpoint.metadata_json["fatal_reason"] == "all_sources_failed"
         assert checkpoint.last_successful_run_at is None
@@ -1130,6 +1146,7 @@ async def test_empty_catalog_autonomous_retrieval_fails_and_stops(tmp_path):
             .filter(MonitorCheckpoint.case_id == case.id)
             .first()
         )
+        assert checkpoint is not None
         assert checkpoint.metadata_json["coverage"] == "not_attempted"
         assert checkpoint.metadata_json["fatal_reason"] == "no_source_acquisition"
         assert checkpoint.last_successful_run_at is None
@@ -1154,6 +1171,8 @@ async def test_legacy_topic_result_stays_unknown_through_service(tmp_path):
     )
     assert result["acquisition_observed"] is False
     assert result["acquisition_coverage"] == "unknown"
+    assert result["source_outcomes"] == []
+    assert result["sources_used"] == []
 
     service = _make_service(tmp_path)
     service.topic_fetcher.fetch_articles_by_topic = AsyncMock(return_value=result)
@@ -1248,19 +1267,39 @@ async def test_sources_used_ignores_self_declared_success():
     assert result["acquisition_coverage"] == "failed"
 
 
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        pytest.param(
+            {
+                **SUCCESS_OUTCOME,
+                "status": "skipped",
+                "attempted": False,
+                "reason": "rss_seed_not_network_acquired",
+                "article_count": 1,
+            },
+            id="fabricated-rss-skip",
+        ),
+        pytest.param(
+            {
+                **SUCCESS_OUTCOME,
+                "source_name": "Manual",
+                "source_url": "https://manual.example/x",
+                "source_type": "manual",
+                "fetch_strategy": "manual",
+                "status": "skipped",
+                "attempted": False,
+                "article_count": 1,
+            },
+            id="manual-skip-without-article",
+        ),
+    ],
+)
 @pytest.mark.asyncio
-async def test_fabricated_rss_skip_is_not_usable_seed(tmp_path):
+async def test_non_network_skip_without_usable_article_is_fatal(tmp_path, outcome):
     service = _make_service(tmp_path)
-    fabricated = {
-        **SUCCESS_OUTCOME,
-        "status": "skipped",
-        "attempted": False,
-        "reason": "rss_seed_not_network_acquired",
-        "article_count": 1,
-    }
-
     case = await _run_retrieve(
-        service, case_id=None, payload=_fetch_payload("not_attempted", outcomes=[fabricated])
+        service, case_id=None, payload=_fetch_payload("not_attempted", outcomes=[outcome])
     )
 
     assert case.status == CaseStatus.FAILED
@@ -1280,32 +1319,11 @@ async def test_fabricated_rss_skip_is_not_usable_seed(tmp_path):
             .filter(MonitorCheckpoint.case_id == case.id)
             .first()
         )
+        assert checkpoint is not None
         assert checkpoint.last_successful_run_at is None
         assert checkpoint.metadata_json["coverage"] == "not_attempted"
     finally:
         session.close()
-
-
-@pytest.mark.asyncio
-async def test_manual_skip_without_matching_article_is_fatal(tmp_path):
-    service = _make_service(tmp_path)
-    manual = {
-        **SUCCESS_OUTCOME,
-        "source_name": "Manual",
-        "source_url": "https://manual.example/x",
-        "source_type": "manual",
-        "fetch_strategy": "manual",
-        "status": "skipped",
-        "attempted": False,
-        "article_count": 1,
-    }
-
-    case = await _run_retrieve(
-        service, case_id=None, payload=_fetch_payload("not_attempted", outcomes=[manual])
-    )
-
-    assert case.status == CaseStatus.FAILED
-    assert case.metadata_json["retrieval_stage_failure"]["reason"] == "no_source_acquisition"
 
 
 def test_known_requested_count_reconciliation():
@@ -1391,6 +1409,17 @@ async def test_inconsistent_degradation_diagnostics_cannot_complete(tmp_path):
 def test_legacy_fetch_wrapper_survives_malformed_parser_results():
     from src.ingester.rss import _coerce_http_status
 
+    with (
+        patch("src.ingester.rss.feedparser.parse", return_value=fake_feed(entries=[entry()])),
+        patch.object(RSSFeed, "_fetch_full_article", return_value=""),
+    ):
+        assert [a["title"] for a in RSSFeed(FEED_URL).fetch()] == ["Test Article"]
+
+    with patch(
+        "src.ingester.rss.feedparser.parse", side_effect=RuntimeError("boom")
+    ):
+        assert RSSFeed(FEED_URL).fetch() == []
+
     assert _coerce_http_status("²") is None
 
     weird_feed = SimpleNamespace(
@@ -1445,10 +1474,7 @@ def test_missing_or_unsupported_strategy_cannot_complete():
 
 
 def test_direct_rss_outcome_dict_carries_supported_strategy():
-    with patch.object(RSSFeed, "_fetch_full_article", return_value=""):
-        payload = RSSFeed(FEED_URL)._classify_feed(
-            fake_feed(entries=[entry()]), 10
-        ).to_dict()
+    payload = _rss_outcome(fake_feed(entries=[entry()]), max_articles=10).to_dict()
 
     assert payload["source_type"] == "rss"
     assert payload["fetch_strategy"] == "rss"

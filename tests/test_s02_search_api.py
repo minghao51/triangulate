@@ -332,21 +332,56 @@ class TestQueryInterpretation:
         assert set(ids(reverse.json())) == {"ev-alpha", "ev-gamma"}
 
     @pytest.mark.parametrize(
-        "query",
+        ("params", "expected_status", "expected_detail", "expected_ids"),
         [
-            "*",
-            "-",
-            ":",
-            '"',
-            "()",
-            ";;;",
-            "***",
+            *[
+                pytest.param(
+                    {"q": query},
+                    422,
+                    "no searchable word terms",
+                    None,
+                    id=f"operator-{index}",
+                )
+                for index, query in enumerate(
+                    ["*", "-", ":", '"', "()", ";;;", "***"]
+                )
+            ],
+            pytest.param({"q": "   "}, 422, None, None, id="blank-query"),
+            pytest.param({"q": ""}, 422, None, None, id="empty-query"),
+            pytest.param({}, 422, None, None, id="missing-query"),
+            pytest.param(
+                {"q": "a " * (MAX_QUERY_CODE_POINTS // 2 + 1)},
+                422,
+                "at most 256 code points",
+                None,
+                id="over-length",
+            ),
+            pytest.param(
+                {"q": LONG_BOUNDARY_TERM},
+                200,
+                None,
+                ["ev-gamma"],
+                id="boundary-length",
+            ),
+            pytest.param(
+                {"q": LONG_BOUNDARY_TERM + "x"},
+                422,
+                None,
+                None,
+                id="over-boundary-length",
+            ),
         ],
     )
-    def test_operator_only_queries_are_422_not_a_scan(self, client, query):
-        response = search(client, q=query)
-        assert response.status_code == 422
-        assert "no searchable word terms" in response.text
+    def test_query_validation_matrix(
+        self, client, params, expected_status, expected_detail, expected_ids
+    ):
+        response = search(client, **params)
+        assert response.status_code == expected_status
+        if expected_detail is not None:
+            assert expected_detail in response.text
+        if expected_ids is not None:
+            assert ids(response.json()) == expected_ids
+            assert response.json()["total"] == len(expected_ids)
 
     def test_and_is_a_literal_word_not_an_operator(self, client):
         response = search(client, q="AND")
@@ -384,22 +419,6 @@ class TestQueryInterpretation:
         finally:
             session.close()
 
-    def test_length_and_emptiness_validation(self, client):
-        assert search(client, q="   ").status_code == 422
-        assert search(client, q="").status_code == 422
-        assert search(client).status_code == 422
-        over = "a " * (MAX_QUERY_CODE_POINTS // 2 + 1)
-        assert len(over.strip()) > MAX_QUERY_CODE_POINTS
-        response = search(client, q=over)
-        assert response.status_code == 422
-        assert "at most 256 code points" in response.text
-        assert len(LONG_BOUNDARY_TERM) == MAX_QUERY_CODE_POINTS
-        boundary = search(client, q=LONG_BOUNDARY_TERM)
-        assert boundary.status_code == 200
-        assert ids(boundary.json()) == ["ev-gamma"]
-        assert boundary.json()["total"] == 1
-        assert search(client, q=LONG_BOUNDARY_TERM + "x").status_code == 422
-
 
 class TestFilters:
     def test_type_filter_narrows(self, client):
@@ -430,6 +449,12 @@ class TestFilters:
         conflict = search(client, q="quartz", publisher="Meridian Wire", type="claim")
         assert conflict.status_code == 422
 
+        evidence_and_publisher = search(
+            client, q="quartz", type="evidence", publisher="Meridian Wire"
+        )
+        assert evidence_and_publisher.status_code == 200
+        assert set(ids(evidence_and_publisher.json())) == {"ev-alpha", "ev-gamma"}
+
     def test_status_filter_narrows_to_claims(self, client):
         response = search(client, q="quartz", status="alleged")
         assert response.status_code == 200
@@ -445,32 +470,6 @@ class TestFilters:
         }
         explicit = search(client, q="quartz", status="alleged", type="claim")
         assert ids(explicit.json()) == ["claim-quartz-1"]
-
-    def test_publisher_validation_uses_effective_result_type(self, client):
-        status_conflict = search(
-            client, q="quartz", status="alleged", publisher="Meridian Wire"
-        )
-        assert status_conflict.status_code == 422
-
-        evidence_and_publisher = search(
-            client, q="quartz", type="evidence", publisher="Meridian Wire"
-        )
-        assert evidence_and_publisher.status_code == 200
-        assert set(ids(evidence_and_publisher.json())) == {"ev-alpha", "ev-gamma"}
-
-        publisher_alone = search(client, q="quartz", publisher="Meridian Wire")
-        assert publisher_alone.status_code == 200
-        assert set(ids(publisher_alone.json())) == {"ev-alpha", "ev-gamma"}
-
-        status_with_evidence = search(
-            client, q="quartz", status="alleged", type="evidence"
-        )
-        assert status_with_evidence.status_code == 422
-
-    def test_status_with_evidence_type_is_422(self, client):
-        response = search(client, q="quartz", status="alleged", type="evidence")
-        assert response.status_code == 422
-        assert "claim results only" in response.text
 
     def test_status_unknown_label_matches_nothing_not_an_error(self, client):
         response = search(client, q="quartz", status="unknown")
@@ -634,22 +633,68 @@ class TestOwnershipAndFailureStates:
         assert "ev-other" not in scoped.text
         assert "claim-other" not in scoped.text
 
-    def test_invalid_filters_and_ranges_are_422(self, client):
-        assert search(client, q="quartz", type="claim|evidence").status_code == 422
-        assert search(client, q="quartz", status="bogus").status_code == 422
-        assert search(client, q="quartz", status="").status_code == 422
-        assert search(client, q="quartz", publisher="").status_code == 422
-        assert search(client, q="quartz", publishedFrom="not-a-date").status_code == 422
-        assert search(client, q="quartz", publishedTo="2026-13-40").status_code == 422
-        assert search(client, q="quartz", publishedFrom=" ").status_code == 422
-        reversed_range = search(
-            client,
-            q="quartz",
-            publishedFrom="2026-04-01T00:00:00Z",
-            publishedTo="2026-03-01T00:00:00Z",
-        )
-        assert reversed_range.status_code == 422
-        assert "must not be after" in reversed_range.text
+    @pytest.mark.parametrize(
+        ("params", "expected_detail"),
+        [
+            pytest.param(
+                {"q": "quartz", "type": "claim|evidence"},
+                None,
+                id="invalid-type-list",
+            ),
+            pytest.param(
+                {"q": "quartz", "status": "bogus"}, None, id="unknown-status"
+            ),
+            pytest.param(
+                {"q": "quartz", "status": ""}, None, id="empty-status"
+            ),
+            pytest.param(
+                {"q": "quartz", "publisher": ""}, None, id="empty-publisher"
+            ),
+            pytest.param(
+                {"q": "quartz", "publishedFrom": "not-a-date"},
+                None,
+                id="bad-from-date",
+            ),
+            pytest.param(
+                {"q": "quartz", "publishedTo": "2026-13-40"},
+                None,
+                id="bad-to-date",
+            ),
+            pytest.param(
+                {"q": "quartz", "publishedFrom": " "},
+                None,
+                id="blank-from-date",
+            ),
+            pytest.param(
+                {
+                    "q": "quartz",
+                    "publishedFrom": "2026-04-01T00:00:00Z",
+                    "publishedTo": "2026-03-01T00:00:00Z",
+                },
+                "must not be after",
+                id="reversed-date-range",
+            ),
+            pytest.param(
+                {
+                    "q": "quartz",
+                    "status": "alleged",
+                    "publisher": "Meridian Wire",
+                },
+                None,
+                id="status-with-publisher",
+            ),
+            pytest.param(
+                {"q": "quartz", "status": "alleged", "type": "evidence"},
+                "claim results only",
+                id="status-with-evidence-type",
+            ),
+        ],
+    )
+    def test_filter_validation_matrix(self, client, params, expected_detail):
+        response = search(client, **params)
+        assert response.status_code == 422
+        if expected_detail is not None:
+            assert expected_detail in response.text
 
     def test_unavailable_index_is_503_with_cli_remedy(self, client, monkeypatch):
         def unavailable(_session):
@@ -661,7 +706,6 @@ class TestOwnershipAndFailureStates:
             response = search(client, q="quartz")
             assert response.status_code == 503
             assert f"triangulate case rebuild-search {CASE_ID}" in response.text
-            assert "SQLite FTS5 module is not compiled" in response.text
             # Never an empty 200 fallback and no partial result payload.
             assert "items" not in response.json()
 

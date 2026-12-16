@@ -31,8 +31,8 @@ describe('classifyCoordinate recorded range boundaries', () => {
     }
   });
 
-  it('classifies a value immediately outside each limit as invalid', () => {
-    const cases: Array<[number, number, string]> = [
+  it('classifies a value immediately outside each limit or non-numeric as invalid', () => {
+    const cases: Array<[unknown, unknown, string]> = [
       [90.0001, 0, 'latitude above the north limit'],
       [-90.0001, 0, 'latitude below the south limit'],
       [0, 180.0001, 'longitude past the east limit'],
@@ -40,6 +40,7 @@ describe('classifyCoordinate recorded range boundaries', () => {
       [91, 0, 'latitude out of range'],
       [0, 181, 'longitude out of range'],
       [1000, 1000, 'both out of range'],
+      ['51.5', -0.1, 'non-numeric stored value'],
     ];
 
     for (const [lat, lon, label] of cases) {
@@ -48,8 +49,8 @@ describe('classifyCoordinate recorded range boundaries', () => {
       expect(result.reason, label).not.toBeNull();
       expect(isPlotable(lat, lon), label).toBe(false);
       // An invalid pair still reports what was stored — nothing is repaired.
-      expect(result.lat, label).toBe(lat);
-      expect(result.lon, label).toBe(lon);
+      expect(result.lat, label).toBe(typeof lat === 'number' && Number.isFinite(lat) ? lat : null);
+      expect(result.lon, label).toBe(typeof lon === 'number' && Number.isFinite(lon) ? lon : null);
     }
   });
 
@@ -72,11 +73,6 @@ describe('classifyCoordinate recorded range boundaries', () => {
     }
   });
 
-  it('classifies a non-numeric stored value as invalid', () => {
-    const result = classifyCoordinate('51.5', -0.1);
-    expect(result.state).toBe('invalid');
-    expect(result.reason).not.toBeNull();
-  });
 });
 
 describe('classifyCoordinate zero is recorded, not unknown', () => {
@@ -123,9 +119,7 @@ describe('projectCoordinate projection', () => {
     expect(projectCoordinate(-90, 180)).toEqual({ leftPercent: 100, topPercent: 100 });
     expect(projectCoordinate(90, 180)).toEqual({ leftPercent: 100, topPercent: 0 });
     expect(projectCoordinate(-90, -180)).toEqual({ leftPercent: 0, topPercent: 100 });
-  });
 
-  it('never invents a position for an unplottable pair', () => {
     expect(projectCoordinate(NaN, NaN)).toBeNull();
     expect(projectCoordinate(Infinity, 0)).toBeNull();
     expect(projectCoordinate(null, 0)).toBeNull();
@@ -133,12 +127,21 @@ describe('projectCoordinate projection', () => {
 });
 
 describe('coordinateStateLabel', () => {
-  it('gives each state its own wording', () => {
-    const labels = [
-      coordinateStateLabel('recorded'),
-      coordinateStateLabel('invalid'),
-      coordinateStateLabel('missing'),
+  it('labels each classified state distinctly', () => {
+    const classifications = [
+      classifyCoordinate(0, 0),
+      classifyCoordinate(999, 0),
+      classifyCoordinate(null, null),
     ];
+    expect(classifications.map((item) => item.state)).toEqual([
+      'recorded',
+      'invalid',
+      'missing',
+    ]);
+    const labels = classifications.map((item) => coordinateStateLabel(item.state));
+    for (const label of labels) {
+      expect(label).toBeTruthy();
+    }
     expect(new Set(labels).size).toBe(3);
   });
 });

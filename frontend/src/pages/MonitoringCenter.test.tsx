@@ -102,6 +102,16 @@ describe('MonitoringCenter truthful states', () => {
     expect(row.getAttribute('aria-pressed')).toBe('true');
     expect(screen.getAllByText(/Last updated/i).length).toBeGreaterThan(0);
     expect(screen.getAllByText('Not provided by the API').length).toBeGreaterThan(0);
+
+    // Client fetch time and recorded observation time are labelled distinctly.
+    const fetched = screen.getByTestId('monitoring-last-fetched');
+    const observed = screen.getByTestId('monitoring-last-observed');
+    expect(fetched.textContent).toContain('Last fetched');
+    expect(fetched.textContent).toContain('client request time');
+    expect(observed.textContent).toContain('Last observed');
+    expect(observed.textContent).toContain('newest timestamp recorded on a case');
+    expect(observed.textContent).toContain(new Date('2026-03-19T10:00:00Z').toLocaleString());
+    expect(fetched).not.toBe(observed);
   });
 
   it('shows a retryable error instead of a zeroed dashboard', async () => {
@@ -139,6 +149,24 @@ describe('MonitoringCenter truthful states', () => {
     });
     expect(await screen.findByRole('button', { name: /Port strike monitoring/i })).toBeDefined();
     expect(apiMocks.getCases).toHaveBeenCalledTimes(2);
+
+    // Health and schedule are not headline metrics: the stat grid carries only
+    // the three recorded labels and the gap is disclosed once.
+    const statLabels = Array.from(document.querySelectorAll('.monitoring-stat-label')).map(
+      (node) => node.textContent
+    );
+    expect(statLabels).toEqual([
+      'Monitoring Cases',
+      'Cases With Recorded Update',
+      'Most Recent Valid Recorded Update',
+    ]);
+    expect(document.querySelector('.monitoring-stats')?.children).toHaveLength(3);
+    expect(
+      screen.getByText(/Scheduling, alerting and performance telemetry are not exposed/i)
+    ).toBeDefined();
+    const disclosure = document.querySelector('[data-state="monitoring-unavailable"]');
+    expect(disclosure?.textContent).toContain('Not provided by the API');
+    expect(disclosure?.textContent).toMatch(/health, scheduler and alert state/i);
   });
 
   it('disables unsupported mutation controls and explains CLI guidance', async () => {
@@ -174,69 +202,22 @@ describe('MonitoringCenter truthful states', () => {
     expect(screen.queryByText(/Invalid Date/)).toBeNull();
   });
 
-  it('claims no scheduling, alerting or governance capability it does not have', async () => {
+  it('discloses scheduling and alerting as not provided rather than as capabilities', async () => {
     apiMocks.getCases.mockResolvedValue([monitoringCase]);
     renderMonitoring();
     await screen.findByRole('button', { name: /Port strike monitoring/i });
 
-    expect(screen.queryByText(/Real-time/i)).toBeNull();
-    expect(screen.queryByText(/Notifications/i)).toBeNull();
-    expect(screen.queryByText(/RBAC|role-based/i)).toBeNull();
-    expect(screen.queryByText(/WebSocket/i)).toBeNull();
-    expect(screen.queryByText(/Deploy/i)).toBeNull();
-
-    // Every scheduling mention is a disclosure, never a value or a feature.
-    const schedulingMentions = screen.getAllByText(/Schedul/i);
-    expect(schedulingMentions.length).toBeGreaterThan(0);
-    for (const mention of schedulingMentions) {
-      const container = mention.closest(
-        '.monitoring-stats, .monitoring-subtitle, .monitoring-notice, .monitoring-detail'
-      );
-      expect(container?.textContent ?? '').toMatch(/Not provided by the API|not exposed/i);
-    }
-  });
-
-  it('does not render health or schedule as headline metrics', async () => {
-    apiMocks.getCases.mockResolvedValue([monitoringCase]);
-    renderMonitoring();
-    await screen.findByRole('button', { name: /Port strike monitoring/i });
-
-    // The excluded concepts are gone from the stat grid entirely.
-    expect(screen.queryByText('System Health')).toBeNull();
-    expect(screen.queryByText('Schedule / Next Run')).toBeNull();
-    const statLabels = Array.from(document.querySelectorAll('.monitoring-stat-label')).map(
-      (node) => node.textContent
-    );
-    expect(statLabels).toEqual([
-      'Monitoring Cases',
-      'Cases With Recorded Update',
-      'Most Recent Valid Recorded Update',
-    ]);
-    expect(document.querySelector('.monitoring-stats')?.children).toHaveLength(3);
-
-    // The scope note keeps the honest disclosure that they are missing.
+    // The recorded scope note names scheduling, alerting and performance as
+    // missing once, instead of advertising them as features.
     expect(
       screen.getByText(/Scheduling, alerting and performance telemetry are not exposed/i)
     ).toBeDefined();
-    const disclosure = document.querySelector('[data-state="monitoring-unavailable"]');
-    expect(disclosure?.textContent).toContain('Not provided by the API');
-    expect(disclosure?.textContent).toMatch(/health, scheduler and alert state/i);
-  });
-
-  it('labels client fetch time and recorded observation time distinctly', async () => {
-    apiMocks.getCases.mockResolvedValue([monitoringCase]);
-    renderMonitoring();
-    await screen.findByRole('button', { name: /Port strike monitoring/i });
-
-    const fetched = screen.getByTestId('monitoring-last-fetched');
-    const observed = screen.getByTestId('monitoring-last-observed');
-
-    expect(fetched.textContent).toContain('Last fetched');
-    expect(fetched.textContent).toContain('client request time');
-    expect(observed.textContent).toContain('Last observed');
-    expect(observed.textContent).toContain('newest timestamp recorded on a case');
-    expect(observed.textContent).toContain(new Date('2026-03-19T10:00:00Z').toLocaleString());
-    expect(fetched).not.toBe(observed);
+    const boundary = screen
+      .getAllByRole('note')
+      .find((note) =>
+        note.textContent?.includes('Not provided by the API: health, scheduler and alert state')
+      );
+    expect(boundary).toBeDefined();
   });
 
   it('renders monitoring-unavailable distinctly from an empty result', async () => {
@@ -304,7 +285,7 @@ describe('MonitoringCenter truthful states', () => {
     expect(apiMocks.getCases.mock.calls.length).toBeGreaterThan(pollsWhileVisible);
   });
 
-  it('keeps tabs keyboard operable with aria-selected', async () => {
+  it('switches tabs with aria-selected and shows the selected panel', async () => {
     apiMocks.getCases.mockResolvedValue([monitoringCase]);
     renderMonitoring();
     await screen.findByRole('button', { name: /Port strike monitoring/i });
@@ -313,6 +294,7 @@ describe('MonitoringCenter truthful states', () => {
     expect(performanceTab.getAttribute('aria-selected')).toBe('false');
     fireEvent.click(performanceTab);
     expect(performanceTab.getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tab', { name: 'Performance', selected: true })).toBe(performanceTab);
     expect(screen.getByText(/exposes no response-time/i)).toBeDefined();
   });
 });

@@ -27,18 +27,22 @@ const makeEvent = (id: string, overrides: Partial<TimelineEvent> = {}): Timeline
 
 const newClient = () => new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
-function renderMap(caseId: string, queryClient: QueryClient = newClient()) {
+function renderMap(caseId: string, queryClient: QueryClient = newClient(), refreshToken = 0) {
   // The map links each event to its case event context, so it renders inside a
   // router like the case workspace does.
-  const ui = (id: string) => (
+  const ui = (id: string, token: number) => (
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={[`/cases/${id || 'none'}/map`]}>
-        <MapTab caseId={id} />
+        <MapTab caseId={id} refreshToken={token} />
       </MemoryRouter>
     </QueryClientProvider>
   );
-  const result = render(ui(caseId));
-  return { queryClient, rerenderWith: (id: string) => result.rerender(ui(id)), ...result };
+  const result = render(ui(caseId, refreshToken));
+  return {
+    queryClient,
+    rerenderWith: (id: string, token = 0) => result.rerender(ui(id, token)),
+    ...result,
+  };
 }
 
 const deferred = <T,>() => {
@@ -74,9 +78,10 @@ describe('MapTab reader states', () => {
     expect(screen.getByText('1 mapped')).toBeDefined();
   });
 
-  it('renders a distinct empty state that keeps the recorded wording', async () => {
+  it('renders a distinct empty state that keeps the recorded wording and keeps unplottable events listed', async () => {
     apiMocks.getTimelineForCase.mockResolvedValue([
-      makeEvent('no-coords', { locationLat: null, locationLon: null }),
+      makeEvent('invalid', { locationLat: 200, locationLon: 0 }),
+      makeEvent('missing', { locationLat: null, locationLon: null }),
     ]);
 
     const { container } = renderMap('case-1');
@@ -84,9 +89,17 @@ describe('MapTab reader states', () => {
     expect(
       await screen.findByText('No geotagged events are available for this case yet.')
     ).toBeDefined();
-    expect(container.querySelector('[data-state="empty"]')).not.toBeNull();
+    const empty = container.querySelector('[data-state="empty"]');
+    expect(empty).not.toBeNull();
+    expect(empty?.classList.contains('map-empty')).toBe(true);
     expect(container.querySelector('[data-state="loading"]')).toBeNull();
+    expect(container.querySelector('[data-state="network-error"]')).toBeNull();
     expect(screen.getByText('0 mapped')).toBeDefined();
+
+    // Nothing recorded is dropped: both unplottable events stay listed.
+    expect(screen.getByText('2 events not plotted')).toBeDefined();
+    expect(container.querySelectorAll('[data-coordinate-state="invalid"]')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-coordinate-state="missing"]')).toHaveLength(1);
   });
 
   it('renders a retryable network error that clears after a successful retry', async () => {
@@ -155,30 +168,33 @@ describe('MapTab reader states', () => {
     expect(screen.queryByText('Event from A')).toBeNull();
   });
 
-  it('keeps data and keyboard focus across a background refetch', async () => {
+  it('keeps the selected marker and its focus when its own refreshToken triggers a background refresh', async () => {
     apiMocks.getTimelineForCase.mockResolvedValue([makeEvent('event-1'), makeEvent('event-2')]);
 
-    const { container, queryClient } = renderMap('case-1');
+    const { container, rerenderWith } = renderMap('case-1');
 
     expect(await screen.findByText('Event event-1')).toBeDefined();
 
-    const markers = container.querySelectorAll('.map-marker');
-    expect(markers).toHaveLength(2);
-    const focusedMarker = markers[1] as HTMLElement;
-    focusedMarker.focus();
-    expect(document.activeElement).toBe(focusedMarker);
+    const row = container.querySelector('[data-event-id="event-1"].map-event-select') as HTMLElement;
+    fireEvent.click(row);
+    const marker = container.querySelector('[data-event-id="event-1"].map-marker') as HTMLElement;
+    expect(marker.getAttribute('aria-pressed')).toBe('true');
+    expect(document.activeElement).toBe(marker);
 
-    apiMocks.getTimelineForCase.mockResolvedValue([makeEvent('event-1'), makeEvent('event-2')]);
-    await act(async () => {
-      await queryClient.refetchQueries({ queryKey: ['timeline', 'case-1'] });
-    });
+    apiMocks.getTimelineForCase.mockResolvedValue([
+      makeEvent('event-1'),
+      makeEvent('event-2'),
+      makeEvent('event-3'),
+    ]);
+    rerenderWith('case-1', 1);
 
-    // The refetch replaced data only: same markers, same focused element.
-    expect(screen.getByText('Event event-1')).toBeDefined();
-    expect(container.querySelectorAll('.map-marker')).toHaveLength(2);
-    expect(document.activeElement).toBe(focusedMarker);
-    expect(container.contains(focusedMarker)).toBe(true);
-    expect(apiMocks.getTimelineForCase).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(apiMocks.getTimelineForCase).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('Event event-3')).toBeDefined();
+    expect(container.querySelectorAll('.map-marker')).toHaveLength(3);
+    const markerAfter = container.querySelector('[data-event-id="event-1"].map-marker') as HTMLElement;
+    expect(markerAfter.getAttribute('aria-pressed')).toBe('true');
+    expect(document.activeElement).toBe(markerAfter);
+    expect(screen.getByRole('status').textContent).toContain('Event event-1');
   });
 });
 
@@ -191,6 +207,7 @@ describe('MapTab recorded geography', () => {
     apiMocks.getTimelineForCase.mockResolvedValue([
       makeEvent('recorded', { locationLat: 51.5, locationLon: -0.1 }),
       makeEvent('boundary', { locationLat: 90, locationLon: 180 }),
+      makeEvent('null-island', { locationLat: 0, locationLon: 0 }),
       makeEvent('out-of-range', { locationLat: 91, locationLon: 0 }),
       makeEvent('non-finite', { locationLat: Number.NaN, locationLon: 0 }),
       makeEvent('absent', { locationLat: null, locationLon: null }),
@@ -200,12 +217,18 @@ describe('MapTab recorded geography', () => {
 
     expect(await screen.findByText('Event recorded')).toBeDefined();
 
-    // Only the two recorded pairs produce markers.
+    // Only the recorded pairs produce markers; 0,0 is recorded at 50%/50%.
     const markerIds = Array.from(container.querySelectorAll('.map-marker')).map((node) =>
       node.getAttribute('data-event-id')
     );
-    expect(markerIds).toEqual(['recorded', 'boundary']);
-    expect(screen.getByText('2 mapped')).toBeDefined();
+    expect(markerIds).toEqual(['recorded', 'boundary', 'null-island']);
+    expect(screen.getByText('3 mapped')).toBeDefined();
+    const nullIsland = container.querySelector(
+      '[data-event-id="null-island"].map-marker'
+    ) as HTMLElement;
+    expect(nullIsland.style.left).toBe('50%');
+    expect(nullIsland.style.top).toBe('50%');
+    expect(nullIsland.getAttribute('aria-label')).toContain('at 0, 0');
 
     // Invalid and missing are both visible, and distinguishable from each other.
     expect(screen.getByText('3 events not plotted')).toBeDefined();
@@ -215,26 +238,6 @@ describe('MapTab recorded geography', () => {
     expect(missingRows).toHaveLength(1);
     expect(screen.getAllByText('Invalid coordinates')).toHaveLength(2);
     expect(screen.getByText('No recorded coordinates')).toBeDefined();
-  });
-
-  it('plots a stored 0,0 event as recorded, not as unknown', async () => {
-    apiMocks.getTimelineForCase.mockResolvedValue([
-      makeEvent('null-island', { locationLat: 0, locationLon: 0 }),
-    ]);
-
-    const { container } = renderMap('case-1');
-
-    expect(await screen.findByText('Event null-island')).toBeDefined();
-    const markers = container.querySelectorAll('.map-marker');
-    expect(markers).toHaveLength(1);
-
-    const marker = markers[0] as HTMLElement;
-    expect(marker.style.left).toBe('50%');
-    expect(marker.style.top).toBe('50%');
-    expect(marker.getAttribute('aria-label')).toContain('at 0, 0');
-    expect(screen.getByText('1 mapped')).toBeDefined();
-    expect(screen.queryByText('No recorded coordinates')).toBeNull();
-    expect(container.querySelector('[data-state="empty"]')).toBeNull();
   });
 
   it('selects from the list to the marker and back using recorded ids only', async () => {
@@ -294,24 +297,5 @@ describe('MapTab recorded geography', () => {
     }
   });
 
-  it('renders the shared map-empty state when nothing is plottable', async () => {
-    apiMocks.getTimelineForCase.mockResolvedValue([
-      makeEvent('invalid', { locationLat: 200, locationLon: 0 }),
-      makeEvent('missing', { locationLat: null, locationLon: null }),
-    ]);
-
-    const { container } = renderMap('case-1');
-
-    expect(
-      await screen.findByText('No geotagged events are available for this case yet.')
-    ).toBeDefined();
-    const empty = container.querySelector('[data-state="empty"]');
-    expect(empty).not.toBeNull();
-    expect(empty?.classList.contains('map-empty')).toBe(true);
-    expect(container.querySelector('[data-state="loading"]')).toBeNull();
-    expect(container.querySelector('[data-state="network-error"]')).toBeNull();
-
-    // Nothing recorded is dropped: both unplottable events stay listed.
-    expect(screen.getByText('2 events not plotted')).toBeDefined();
-  });
 });
+

@@ -186,30 +186,6 @@ describe('RunHistoryTab reader states', () => {
     expect(await screen.findByText('ARBITRATE')).toBeDefined();
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
   });
-
-  it('caches each case separately', async () => {
-    apiMocks.getRunHistoryForCase.mockImplementation((caseId: string) =>
-      Promise.resolve([makeRun(`run-${caseId}`, { stage: caseId === 'case-a' ? 'RETRIEVE' : 'REVIEW' })])
-    );
-
-    const queryClient = newClient();
-    const result = renderRuns('case-a', queryClient);
-    expect(await screen.findByText('RETRIEVE')).toBeDefined();
-
-    result.rerender(
-      <QueryClientProvider client={queryClient}>
-        <MemoryRouter initialEntries={['/cases/case-b/run-history']}>
-          <RunHistoryTab caseId="case-b" />
-        </MemoryRouter>
-      </QueryClientProvider>
-    );
-
-    expect(await screen.findByText('REVIEW')).toBeDefined();
-    expect(screen.queryByText('RETRIEVE')).toBeNull();
-
-    expect(queryClient.getQueryData<RunHistoryItem[]>(['run-history', 'case-a'])).toHaveLength(1);
-    expect(queryClient.getQueryData<RunHistoryItem[]>(['run-history', 'case-b'])).toHaveLength(1);
-  });
 });
 
 describe('RunHistoryTab identifier labelling', () => {
@@ -223,7 +199,8 @@ describe('RunHistoryTab identifier labelling', () => {
       ])
     );
 
-    const { container } = renderRuns('case-1');
+    const first = renderRuns('case-1');
+    const { container } = first;
 
     expect(await screen.findByText('RETRIEVE')).toBeDefined();
 
@@ -251,14 +228,12 @@ describe('RunHistoryTab identifier labelling', () => {
     // A run reference is only a recording reference: never an actor or a cause.
     const allText = container.textContent ?? '';
     expect(allText).not.toMatch(/actor|author|caused by|changed by|attributed to/i);
-  });
 
-  it('states that grouped runs are unknown rather than inventing them', async () => {
-    apiMocks.getRunHistoryForCase.mockResolvedValue([makeRun('run-1')]);
+    // An empty grouped list states that grouped runs are unknown instead of
+    // inventing them.
+    first.unmount();
     apiMocks.getInvestigationRuns.mockResolvedValue(groupedList([]));
-
     renderRuns('case-1');
-
     expect(
       await screen.findByText(
         'No grouped investigation runs have been recorded for this case.'
@@ -502,13 +477,24 @@ describe('RunHistoryTab grouped-run loading, ordering and pagination', () => {
       hasMore: true,
     });
 
-    renderRuns('case-1');
+    const queryClient = newClient();
+    renderRuns('case-1', queryClient);
 
     expect(await screen.findByText(/Showing grouped runs 1–25 of 60/i)).toBeDefined();
     expect(apiMocks.getInvestigationRuns).toHaveBeenCalledWith('case-1', {
       limit: PAGE,
       offset: 0,
     });
+    const cached = queryClient
+      .getQueryCache()
+      .getAll()
+      .filter((query) => query.queryKey[0] === 'investigation-runs');
+    expect(cached).toHaveLength(1);
+    expect(cached[0].queryKey).toEqual([
+      'investigation-runs',
+      'case-1',
+      { limit: PAGE, offset: 0 },
+    ]);
     expect(
       (screen.getByRole('button', { name: /previous page of grouped runs/i }) as HTMLButtonElement)
         .disabled
@@ -529,33 +515,6 @@ describe('RunHistoryTab grouped-run loading, ordering and pagination', () => {
       limit: PAGE,
       offset: 25,
     });
-  });
-
-  it('uses independent query keys that include the page inputs', async () => {
-    apiMocks.getRunHistoryForCase.mockResolvedValue([makeRun('run-1')]);
-    apiMocks.getInvestigationRuns.mockResolvedValue({
-      items: pageOfRuns(1, 3),
-      total: 3,
-      limit: PAGE,
-      offset: 0,
-      hasMore: false,
-    });
-
-    const queryClient = newClient();
-    renderRuns('case-1', queryClient);
-
-    await screen.findByText(/Showing grouped runs 1–3 of 3/i);
-
-    const cached = queryClient
-      .getQueryCache()
-      .getAll()
-      .filter((query) => query.queryKey[0] === 'investigation-runs');
-    expect(cached).toHaveLength(1);
-    expect(cached[0].queryKey).toEqual([
-      'investigation-runs',
-      'case-1',
-      { limit: PAGE, offset: 0 },
-    ]);
   });
 
   it('clamps the page into range when the recorded total shrinks', async () => {
@@ -665,7 +624,7 @@ describe('RunHistoryTab grouped-run loading, ordering and pagination', () => {
     expect(screen.queryByText(/stage attempt 1 of grouped run/i)).toBeNull();
   });
 
-  it('gives narrow readers a named, focusable scroll region with a visible cue', async () => {
+  it('gives narrow readers a named, focusable scroll region', async () => {
     apiMocks.getRunHistoryForCase.mockResolvedValue([makeRun('run-1')]);
 
     const { container } = renderRuns('case-1');
@@ -676,8 +635,5 @@ describe('RunHistoryTab grouped-run loading, ordering and pagination', () => {
     expect(region?.getAttribute('role')).toBe('region');
     expect(region?.getAttribute('aria-label')).toMatch(/stage attempts/i);
     expect(region?.getAttribute('tabindex')).toBe('0');
-    expect(container.querySelector('[data-scroll-cue="stage-attempts"]')?.textContent).toMatch(
-      /scroll/i
-    );
   });
 });

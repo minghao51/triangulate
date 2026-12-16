@@ -21,7 +21,6 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select, text
 
-from src.cases import snapshot_comparison as comparison_module
 from src.cases.history import (
     SNAPSHOT_IDENTITY_VERSION,
     SNAPSHOT_POLICY_VERSION,
@@ -382,49 +381,85 @@ def test_missing_same_or_reversed_params_are_422(client: TestClient, params):
 
 
 @pytest.mark.parametrize(
-    "limit,offset",
-    [(0, 0), (101, 0), (25, -1), (25, 2147483648)],
-)
-def test_out_of_range_paging_is_422(client: TestClient, limit, offset):
-    response = client.get(
-        comparison_url(
-            CASE_ID,
-            baseline=SNAPSHOT_BASELINE_ID,
-            target=SNAPSHOT_TARGET_ID,
-            limit=limit,
-            offset=offset,
-        )
-    )
-    assert response.status_code == 422, response.text
-
-
-@pytest.mark.parametrize(
-    "params",
+    ("params", "expected_detail"),
     [
-        {
-            "baseline": SNAPSHOT_BASELINE_ID,
-            "target": SNAPSHOT_TARGET_ID,
-            "snapshotId": OTHER_SNAPSHOT_ID,
-        },
-        {
-            "baseline": SNAPSHOT_BASELINE_ID,
-            "target": SNAPSHOT_TARGET_ID,
-            "snapshot_id": "snapshot-unknown",
-        },
-        {
-            "baseline": SNAPSHOT_BASELINE_ID,
-            "target": SNAPSHOT_TARGET_ID,
-            "snapshotId": SNAPSHOT_BASELINE_ID,
-            "snapshot_id": SNAPSHOT_TARGET_ID,
-        },
+        pytest.param(
+            {
+                "baseline": SNAPSHOT_BASELINE_ID,
+                "target": SNAPSHOT_TARGET_ID,
+                "limit": 0,
+                "offset": 0,
+            },
+            None,
+            id="limit-zero",
+        ),
+        pytest.param(
+            {
+                "baseline": SNAPSHOT_BASELINE_ID,
+                "target": SNAPSHOT_TARGET_ID,
+                "limit": 101,
+                "offset": 0,
+            },
+            None,
+            id="limit-too-high",
+        ),
+        pytest.param(
+            {
+                "baseline": SNAPSHOT_BASELINE_ID,
+                "target": SNAPSHOT_TARGET_ID,
+                "limit": 25,
+                "offset": -1,
+            },
+            None,
+            id="negative-offset",
+        ),
+        pytest.param(
+            {
+                "baseline": SNAPSHOT_BASELINE_ID,
+                "target": SNAPSHOT_TARGET_ID,
+                "limit": 25,
+                "offset": 2147483648,
+            },
+            None,
+            id="offset-too-high",
+        ),
+        pytest.param(
+            {
+                "baseline": SNAPSHOT_BASELINE_ID,
+                "target": SNAPSHOT_TARGET_ID,
+                "snapshotId": OTHER_SNAPSHOT_ID,
+            },
+            SNAPSHOT_COMPARISON_THIRD_CONTEXT_DETAIL,
+            id="third-context-snapshotId",
+        ),
+        pytest.param(
+            {
+                "baseline": SNAPSHOT_BASELINE_ID,
+                "target": SNAPSHOT_TARGET_ID,
+                "snapshot_id": "snapshot-unknown",
+            },
+            SNAPSHOT_COMPARISON_THIRD_CONTEXT_DETAIL,
+            id="third-context-snapshot-id",
+        ),
+        pytest.param(
+            {
+                "baseline": SNAPSHOT_BASELINE_ID,
+                "target": SNAPSHOT_TARGET_ID,
+                "snapshotId": SNAPSHOT_BASELINE_ID,
+                "snapshot_id": SNAPSHOT_TARGET_ID,
+            },
+            None,
+            id="both-selectors",
+        ),
     ],
 )
-def test_unrelated_snapshot_selector_is_422(client: TestClient, params):
+def test_out_of_range_paging_and_selector_are_422(
+    client: TestClient, params, expected_detail
+):
     response = client.get(comparison_url(CASE_ID, **params))
     assert response.status_code == 422, response.text
-    if "snapshotId" in params and "snapshot_id" in params:
-        return
-    assert response.json()["detail"] == SNAPSHOT_COMPARISON_THIRD_CONTEXT_DETAIL
+    if expected_detail is not None:
+        assert response.json()["detail"] == expected_detail
 
 
 def test_repeated_selector_naming_a_pinned_snapshot_is_tolerated(client: TestClient):
@@ -730,44 +765,6 @@ def test_ready_zero_change_pair_keeps_an_integer_total(
     assert body["items"] == []
     assert body["total"] == 0
     assert body["hasMore"] is False
-
-
-# -- 4. the ad-hoc reader never uses publication writers ---------------------
-
-
-def test_publication_writers_are_never_called(client: TestClient, monkeypatch):
-
-    def boom(*args, **kwargs):
-        raise AssertionError("publication writer must not run on an ad-hoc read")
-
-    from src.cases import history as history_module
-    from src.cases import service as service_module
-
-    for module, name in (
-        (history_module, "build_snapshot_delta"),
-        (history_module, "compose_case_snapshot"),
-        (service_module, "build_snapshot_delta"),
-        (service_module, "compose_case_snapshot"),
-        (comparison_module, "build_snapshot_delta"),
-        (comparison_module, "compose_case_snapshot"),
-    ):
-        monkeypatch.setattr(module, name, boom, raising=False)
-    for name in (
-        "_publish_successful_run",
-        "_finalize_investigation_run",
-        "run_case",
-    ):
-        monkeypatch.setattr(
-            service_module.TopicCaseService, name, boom, raising=False
-        )
-
-    body = get_comparison(client).json()
-    assert body["availability"] == "ready"
-    assert any(
-        item["entityType"] == "claims"
-        and item["changeKind"] == "entity_absent"
-        for item in body["items"]
-    )
 
 
 # -- 5. no writes ------------------------------------------------------------

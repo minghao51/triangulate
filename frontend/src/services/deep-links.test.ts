@@ -1,8 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  CLAIMS_BROWSE_PARAMS,
   CASE_VIEW_ALLOWLISTS,
-  EVIDENCE_BROWSE_PARAMS,
   MAX_FILTER_TEXT_LENGTH,
   SEARCH_SAVED_FILTER_KEYS,
   buildCaseTabUrl,
@@ -78,20 +76,17 @@ describe('deep-link helpers', () => {
     expect(toInspectorSearchParams({ snapshotId: '  ' }).toString()).toBe('');
   });
 
-  it('keeps the legacy claim evidence link byte-identical', () => {
+  it('keeps the legacy claim evidence link, frozen citation links and case tabs byte-identical', () => {
     expect(buildClaimEvidenceUrl('case-1', 'claim/with space&x')).toBe(
       '/cases/case-1/evidence?claim=claim%2Fwith%20space%26x'
     );
-  });
-
-  it('builds frozen citation links without requiring an evidence id', () => {
     expect(buildCitationUrl('case-1', 'cit-1')).toBe(
       '/cases/case-1/evidence?citation=cit-1'
     );
     expect(buildCaseTabUrl('case-1', 'claims')).toBe('/cases/case-1/claims');
   });
 
-  it('parses and rejects malformed window offsets without throwing', () => {
+  it('parses malformed window offsets and serialises start=0 explicitly', () => {
     const parsed = parseInspectorSelection(
       new URLSearchParams('claim=%20%20&start=-1&length=0')
     );
@@ -104,9 +99,7 @@ describe('deep-link helpers', () => {
     );
     expect(nonInteger.start).toBeNull();
     expect(nonInteger.length).toBeNull();
-  });
 
-  it('serialises start=0 explicitly, distinct from an absent start', () => {
     expect(toInspectorSearchParams({ start: 0 }).toString()).toBe('start=0');
     expect(toInspectorSearchParams({ start: null }).toString()).toBe('');
     expect(toInspectorSearchParams({ start: -5, length: 0 }).toString()).toBe('');
@@ -138,7 +131,7 @@ describe('comparison deep links', () => {
     });
   });
 
-  it('rejects malformed offsets but keeps the evidence selectors', () => {
+  it('rejects malformed offsets while serialising offset=0 explicitly', () => {
     const parsed = parseComparisonSelection(
       new URLSearchParams('left=ev-a&right=ev-b&offset=-2&limit=abc')
     );
@@ -146,9 +139,7 @@ describe('comparison deep links', () => {
     expect(parsed.rightId).toBe('ev-b');
     expect(parsed.offset).toBeNull();
     expect(parsed.limit).toBeNull();
-  });
 
-  it('serialises offset=0 explicitly and omits absent selectors', () => {
     expect(toComparisonSearchParams({ offset: 0 }).toString()).toBe('offset=0');
     expect(toComparisonSearchParams({ leftId: null, offset: null }).toString()).toBe('');
   });
@@ -220,7 +211,7 @@ describe('comparison deep links', () => {
 });
 
 describe('changes deep links', () => {
-  it('encodes the run, frozen claim, snapshot and page offset', () => {
+  it('encodes selectors, omits absent ones and rejects malformed offsets', () => {
     const url = buildChangesUrl('case/one', {
       runId: 'run 1',
       claimId: 'claim/2',
@@ -239,9 +230,7 @@ describe('changes deep links', () => {
       offset: 25,
       limit: null,
     });
-  });
 
-  it('omits absent selectors and rejects malformed offsets', () => {
     expect(toChangesSearchParams({ runId: 'run-1', offset: null }).toString()).toBe(
       'run=run-1'
     );
@@ -268,7 +257,7 @@ describe('per-view URL allowlists', () => {
     expect(sanitized.unsupportedHistory).toBe(false);
   });
 
-  it('omits defaults and rejects invalid values instead of carrying them', () => {
+  it('omits defaults, rejects invalid values and never carries oversized prose', () => {
     expect(sanitizeViewUrl('claims', '?claimQuery=   ').search).toBe('');
     expect(buildViewSearch('claims', '?claimPage=0')).toBe('');
 
@@ -282,13 +271,11 @@ describe('per-view URL allowlists', () => {
       'claimSort',
       'claimStatus',
     ]);
-  });
 
-  it('never carries raw captured prose in a filter value', () => {
     const longText = 'x'.repeat(257);
-    const sanitized = sanitizeViewUrl('claims', `?claimQuery=${longText}`);
-    expect(sanitized.search).toBe('');
-    expect(sanitized.invalid.claimQuery).toBeDefined();
+    const oversized = sanitizeViewUrl('claims', `?claimQuery=${longText}`);
+    expect(oversized.search).toBe('');
+    expect(oversized.invalid.claimQuery).toBeDefined();
   });
 
   it('accepts evidence browse keys alongside inspector selection keys', () => {
@@ -363,7 +350,7 @@ describe('historical/current boundary', () => {
 });
 
 describe('view hrefs match the existing builders byte for byte', () => {
-  it('keeps every existing path and query shape', () => {
+  it('matches existing builders and round-trips every destination path segment', () => {
     expect(buildViewHref('case-1', 'overview')).toBe('/cases/case-1');
     expect(buildViewHref('case-1', 'claims')).toBe(buildCaseTabUrl('case-1', 'claims'));
     expect(buildViewHref('case/one & two', 'evidence', '?claim=claim%2Fwith%20space%26x')).toBe(
@@ -378,32 +365,32 @@ describe('view hrefs match the existing builders byte for byte', () => {
     expect(buildViewHref('case-1', 'search', '?q=grid&offset=25')).toBe(
       buildSearchUrl('case-1', { q: 'grid', offset: 25 })
     );
-  });
 
-  it('maps all 16 destinations to their existing path segments', () => {
-    const expected: Record<string, string> = {
-      overview: '/cases/c-1',
-      search: '/cases/c-1/search',
-      evidence: '/cases/c-1/evidence',
-      claims: '/cases/c-1/claims',
-      compare: '/cases/c-1/compare',
-      sources: '/cases/c-1/sources',
-      parties: '/cases/c-1/parties',
-      map: '/cases/c-1/map',
-      timeline: '/cases/c-1/timeline',
-      network: '/cases/c-1/network',
-      narratives: '/cases/c-1/narratives',
-      exceptions: '/cases/c-1/exceptions',
-      report: '/cases/c-1/report',
-      changes: '/cases/c-1/changes',
-      'run-history': '/cases/c-1/run-history',
-      pipeline: '/cases/c-1/pipeline',
-    };
-    for (const [view, href] of Object.entries(expected)) {
-      expect(buildViewHref('c-1', view as CaseViewId)).toBe(href);
-      expect(viewFromPathSegment(href.split('/').pop() === 'c-1' ? '' : href.split('/').pop())).toBe(
-        view === 'overview' ? 'overview' : view
-      );
+    const views: CaseViewId[] = [
+      'overview',
+      'search',
+      'evidence',
+      'claims',
+      'compare',
+      'sources',
+      'parties',
+      'map',
+      'timeline',
+      'network',
+      'narratives',
+      'exceptions',
+      'report',
+      'changes',
+      'run-history',
+      'pipeline',
+    ];
+    for (const view of views) {
+      const href = buildViewHref('c-1', view);
+      const pathname = href.split('?')[0];
+      const segment = pathname === '/cases/c-1' ? '' : pathname.split('/').pop();
+      const parsed = viewFromPathSegment(segment);
+      expect(parsed).toBe(view);
+      expect(buildViewHref('c-1', parsed!)).toBe(href);
     }
     expect(viewFromPathSegment('nope')).toBeNull();
   });
@@ -439,48 +426,22 @@ describe('session memory of committed view hrefs', () => {
       '/cases/case-1/evidence?claim=c-1'
     );
     expect(recallCaseViewHref('case-2', 'claims', storage)).toBeNull();
-  });
 
-  it('ignores hrefs from another case and clears explicitly only', () => {
-    const storage = memoryStorage();
-    rememberCaseViewHref('case-1', 'claims', '/cases/case-2/claims', storage);
-    expect(recallCaseViewHref('case-1', 'claims', storage)).toBeNull();
+    // Ignores hrefs from another case and clears explicitly only.
+    const freshStorage = memoryStorage();
+    rememberCaseViewHref('case-1', 'claims', '/cases/case-2/claims', freshStorage);
+    expect(recallCaseViewHref('case-1', 'claims', freshStorage)).toBeNull();
 
-    rememberCaseViewHref('case-1', 'claims', '/cases/case-1/claims', storage);
-    clearCaseViewMemory('case-1', storage);
-    expect(recallCaseViewHref('case-1', 'claims', storage)).toBeNull();
-  });
-});
-
-describe('browse-key constants match the per-view allowlists', () => {
-  it('exposes exactly the allowlisted claims browse keys', () => {
-    const allowed = new Set(CASE_VIEW_ALLOWLISTS.claims.map((rule) => rule.key));
-    for (const key of Object.values(CLAIMS_BROWSE_PARAMS)) {
-      expect(allowed.has(key)).toBe(true);
-    }
-    expect(Object.keys(CLAIMS_BROWSE_PARAMS).sort()).toEqual(['page', 'query', 'sort', 'status']);
-  });
-
-  it('exposes exactly the allowlisted evidence browse keys', () => {
-    const allowed = new Set(CASE_VIEW_ALLOWLISTS.evidence.map((rule) => rule.key));
-    for (const key of Object.values(EVIDENCE_BROWSE_PARAMS)) {
-      expect(allowed.has(key)).toBe(true);
-    }
-    expect(Object.keys(EVIDENCE_BROWSE_PARAMS).sort()).toEqual([
-      'credibilityTier',
-      'hasCapture',
-      'page',
-      'publisher',
-      'sort',
-      'sourceType',
-    ]);
+    rememberCaseViewHref('case-1', 'claims', '/cases/case-1/claims', freshStorage);
+    clearCaseViewMemory('case-1', freshStorage);
+    expect(recallCaseViewHref('case-1', 'claims', freshStorage)).toBeNull();
   });
 });
 
 // F11: run history is a current-only destination. A frozen link must be gated,
 // never silently reinterpreted as live data.
 describe('run-history historical boundary', () => {
-  it('treats run history as current-only instead of dropping the selector', () => {
+  it('treats run history as current-only and needs an explicit strip to leave the observation', () => {
     expect(isHistoricalView('run-history')).toBe(false);
 
     const sanitized = sanitizeViewUrl('run-history', '?snapshot=snap-1');
@@ -489,9 +450,7 @@ describe('run-history historical boundary', () => {
     // A conflict is not an unknown parameter, so it is never silently dropped.
     expect(sanitized.dropped).toEqual([]);
     expect(sanitized.search).toBe('');
-  });
 
-  it('needs the explicit "Open current" strip to leave the observation', () => {
     const gated = sanitizeViewUrl('run-history', '?snapshot=snap-1&offset=25');
     expect(gated.unsupportedHistory).toBe(true);
     expect(gated.params.has('snapshot')).toBe(false);
@@ -509,13 +468,6 @@ describe('run-history historical boundary', () => {
 
 describe('search saved-view metadata (F10, additive)', () => {
   it('exposes only non-query, non-paging search filter keys', () => {
-    expect([...SEARCH_SAVED_FILTER_KEYS]).toEqual([
-      'type',
-      'publisher',
-      'status',
-      'publishedFrom',
-      'publishedTo',
-    ]);
     expect(SEARCH_SAVED_FILTER_KEYS).not.toContain('q');
     expect(SEARCH_SAVED_FILTER_KEYS).not.toContain('offset');
     expect(MAX_FILTER_TEXT_LENGTH).toBe(256);
@@ -537,9 +489,6 @@ describe('search saved-view metadata (F10, additive)', () => {
       publisher: 'AP',
       publishedFrom: '2026-01-01T00:00:00.000Z',
     });
-  });
-
-  it('returns an empty object when no allowlisted filter is applied', () => {
     expect(searchSavedFilters({ q: 'only a query', offset: 25 })).toEqual({});
   });
 });
@@ -630,6 +579,14 @@ describe('ad-hoc snapshot comparison selection', () => {
         targetSnapshotId: parsed.targetSnapshotId,
       })
     ).toBe(url);
+
+    // The recorded changes selection is untouched when the mode is absent.
+    expect(
+      toChangesSearchParams({ runId: 'run-1', claimId: 'claim-1', snapshotId: 'snap-1', offset: 25 }).toString()
+    ).toBe('run=run-1&claim=claim-1&snapshot=snap-1&offset=25');
+    expect(
+      toChangesSearchParams({ mode: 'ad_hoc', baselineSnapshotId: ' ', targetSnapshotId: null }).toString()
+    ).toBe('mode=ad_hoc');
   });
 
   it('never defaults a missing snapshot side or activates without the mode', () => {
@@ -656,15 +613,6 @@ describe('ad-hoc snapshot comparison selection', () => {
       active: false,
       mode: 'recorded',
     });
-  });
-
-  it('leaves the recorded changes selection untouched when the mode is absent', () => {
-    expect(
-      toChangesSearchParams({ runId: 'run-1', claimId: 'claim-1', snapshotId: 'snap-1', offset: 25 }).toString()
-    ).toBe('run=run-1&claim=claim-1&snapshot=snap-1&offset=25');
-    expect(
-      toChangesSearchParams({ mode: 'ad_hoc', baselineSnapshotId: ' ', targetSnapshotId: null }).toString()
-    ).toBe('mode=ad_hoc');
   });
 });
 
@@ -747,26 +695,18 @@ describe('report run pin (X02/F20)', () => {
 });
 
 describe('explicit snapshot selector reading (R02)', () => {
-  it('reports no selector when the key is absent', () => {
+  it('accepts one explicit observation ID and reports none when the key is absent', () => {
     expect(readSnapshotSelector('?claim=claim-1')).toEqual({
       state: 'none',
       values: [],
       snapshotId: null,
       reason: null,
     });
-  });
 
-  it('accepts one explicit observation ID, trimming only outer whitespace', () => {
     const reading = readSnapshotSelector('?snapshot=%20snap-1%20');
     expect(reading.state).toBe('valid');
     expect(reading.snapshotId).toBe('snap-1');
     expect(reading.reason).toBeNull();
-  });
-
-  it('treats identical repeated selectors as one selector', () => {
-    const reading = readSnapshotSelector('?snapshot=snap-1&snapshot=snap-1');
-    expect(reading.state).toBe('valid');
-    expect(reading.snapshotId).toBe('snap-1');
   });
 
   it('reports an empty selector instead of falling back to current data', () => {

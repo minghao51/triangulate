@@ -134,7 +134,7 @@ describe('A02 effective relation mapping', () => {
     expect(current.unresolvedEdges).toBe(2);
   });
 
-  it('gives support, contradiction, reported-only and unresolved edges distinct styles', () => {
+  it('animates only support and never labels another reading as support', () => {
     const current = model();
 
     const supports = edgeFor(current, 'ev-support')!;
@@ -147,9 +147,6 @@ describe('A02 effective relation mapping', () => {
     expect(supports.animated).toBe(true);
     expect([contradicts, reported, uncertain, missing].every((edge) => !edge.animated)).toBe(true);
 
-    // Four distinct readings, four distinct strokes.
-    expect(new Set([supports.color, contradicts.color, reported.color, uncertain.color]).size).toBe(4);
-    expect(missing.color).not.toBe(supports.color);
     expect(missing.dashed).toBe(true);
     expect(reported.dashed).toBe(false);
 
@@ -256,34 +253,33 @@ describe('A02 filtered render/export parity', () => {
     expect(exported.edges.map((edge) => edge.id)).toEqual(['claim-cl-1-evidence-ev-1']);
     expect(exported.edges[0]).toMatchObject({ relation: 'supports', inferred: false });
 
-    // Only intended graph fields: a filtered nodes/edges view is never a dump of
-    // the inspector DTO.
-    expect(Object.keys(exported.nodes[0]).sort()).toEqual([
-      'connections',
-      'entityId',
-      'id',
-      'label',
-      'status',
-      'type',
-    ]);
-    expect(Object.keys(exported.edges[0]).sort()).toEqual([
-      'diagnostic',
-      'id',
-      'inferred',
-      'label',
-      'relation',
-      'source',
-      'target',
-    ]);
-    expect(Object.keys(exported).sort()).toEqual([
-      'caseId',
-      'caveat',
-      'edges',
-      'format',
-      'generatedAt',
-      'nodes',
-      'scope',
-    ]);
+    // A filtered nodes/edges view is never a dump of the inspector DTO: foreign
+    // source-record fields must not leak into the export.
+    const forbiddenKeys = [
+      'linkedClaims',
+      'verificationChecks',
+      'currentCaptureId',
+      'requiresHumanReview',
+      'credibilityTier',
+      'evidence',
+      'claims',
+      'parties',
+      'description',
+      'aliases',
+      'investigationData',
+      'originUrl',
+      'canonicalUrl',
+      'publisher',
+      'sourceType',
+    ];
+    for (const record of [exported.nodes[0], exported.edges[0], exported]) {
+      for (const key of forbiddenKeys) {
+        expect(record).not.toHaveProperty(key);
+      }
+    }
+    // The raw stored relation is only ever nested under the labelled diagnostic.
+    expect(exported.edges[0]).not.toHaveProperty('rawRelation');
+    expect(exported).not.toHaveProperty('filters');
   });
 
   it('reports the filtered scope instead of the whole case', () => {

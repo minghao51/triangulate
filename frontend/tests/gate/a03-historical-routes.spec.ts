@@ -1,7 +1,6 @@
 import { test, expect } from '@playwright/test';
 import {
   CASE_ID,
-  ORIGIN,
   assertNoForeignNetwork,
   installApiMock,
   type MockSession,
@@ -14,6 +13,9 @@ import {
  * that bypass the workspace wildcard. Every assertion about a blocked state is a
  * request assertion (`session.audit`), not just visible copy: the gate must be
  * decided before any current case/view reader or poller mounts.
+ *
+ * Each route is exercised for its valid unsupported pin, its explicit escape to
+ * the intended current read, and its invalid/conflicting selector states.
  */
 
 interface RouteCase {
@@ -29,13 +31,13 @@ const ROUTE_CASES: RouteCase[] = [
     label: 'Pipeline',
     path: `/cases/${CASE_ID}/pipeline`,
     heading: 'Pipeline Monitor',
-    readPath: `/api/cases/${CASE_ID}/run-history`,
+    readPath: `/api/cases/${CASE_ID}/pipeline-status`,
   },
   {
     label: 'Network',
     path: `/cases/${CASE_ID}/network`,
     heading: 'Corroboration Network',
-    readPath: `/api/cases/${CASE_ID}/claims`,
+    readPath: `/api/cases/${CASE_ID}/claims/overview`,
   },
   {
     label: 'Sources',
@@ -50,6 +52,8 @@ const ROUTE_CASES: RouteCase[] = [
     readPath: `/api/cases/${CASE_ID}/claims/overview`,
   },
 ];
+
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const settledAudit = async (session: MockSession) => {
   // Any immediate reader or poller mount would already have issued its first
@@ -73,14 +77,59 @@ test.describe('A03 historical selector guard on specialized case routes', () => 
       ).toBeVisible();
       // The requested URL still carries the pin; the selector is not stripped.
       await expect(page).toHaveURL(
-        new RegExp(
-          `${routeCase.path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\?snapshot=snap-gate-1$`
-        )
+        new RegExp(`${escapeRegExp(routeCase.path)}\\?snapshot=snap-gate-1$`)
       );
 
       // No current case detail, view reader or poller request was made.
       expect(await settledAudit(session)).toEqual([]);
       assertNoForeignNetwork(session, `a03:${routeCase.label}`);
+    });
+
+    test(`${routeCase.label}: the explicit escape opens the intended current read`, async ({
+      page,
+    }) => {
+      const session = await installApiMock(page);
+
+      await page.goto(`${routeCase.path}?snapshot=snap-gate-1`);
+      await expect(page.getByText('Unsupported historical view')).toBeVisible();
+      await expect(
+        page.getByRole('link', { name: `Open current ${routeCase.label}` })
+      ).toBeVisible();
+      // Still blocked before the escape: nothing was read.
+      expect(await settledAudit(session)).toEqual([]);
+
+      // The explicit escape removes the pin and mounts the intended reader.
+      await page.getByRole('link', { name: `Open current ${routeCase.label}` }).click();
+      await expect(page.getByRole('heading', { name: routeCase.heading })).toBeVisible();
+      await expect(page).toHaveURL(new RegExp(`${escapeRegExp(routeCase.path)}$`));
+      await expect
+        .poll(() => session.audit.map((entry) => entry.path))
+        .toContain(routeCase.readPath);
+      await expect(page.getByText('Unsupported historical view')).toHaveCount(0);
+      expect(session.audit.every((entry) => entry.method === 'GET')).toBe(true);
+      assertNoForeignNetwork(session, `a03:${routeCase.label}:escape`);
+    });
+
+    test(`${routeCase.label}: blank and conflicting selectors are invalid, never live data`, async ({
+      page,
+    }) => {
+      const session = await installApiMock(page);
+
+      await page.goto(`${routeCase.path}?snapshot=`);
+      await expect(page.getByText('Invalid historical selector')).toBeVisible();
+      await expect(page).toHaveURL(new RegExp(`${escapeRegExp(routeCase.path)}\\?snapshot=$`));
+      expect(await settledAudit(session)).toEqual([]);
+
+      await page.goto(`${routeCase.path}?snapshot=snap-a&snapshot=snap-b`);
+      await expect(page.getByText('Invalid historical selector')).toBeVisible();
+      const alert = page.getByRole('alert');
+      await expect(alert).toContainText('snap-a');
+      await expect(alert).toContainText('snap-b');
+      await expect(page).toHaveURL(
+        new RegExp(`${escapeRegExp(routeCase.path)}\\?snapshot=snap-a&snapshot=snap-b$`)
+      );
+      expect(await settledAudit(session)).toEqual([]);
+      assertNoForeignNetwork(session, `a03:${routeCase.label}:invalid`);
     });
   }
 
@@ -115,31 +164,5 @@ test.describe('A03 historical selector guard on specialized case routes', () => 
       page.getByRole('link', { name: 'Open current Pipeline' })
     ).toBeVisible();
     expect(await settledAudit(session)).toHaveLength(readsAfterEscape);
-  });
-
-  test('Pipeline: blank and duplicate selectors are invalid, never live data', async ({
-    page,
-  }) => {
-    const session = await installApiMock(page);
-
-    await page.goto(`/cases/${CASE_ID}/pipeline?snapshot=`);
-    await expect(page.getByText('Invalid historical selector')).toBeVisible();
-    await expect(page).toHaveURL(/snapshot=$/);
-    expect(await settledAudit(session)).toEqual([]);
-
-    await page.goto(`/cases/${CASE_ID}/pipeline?snapshot=snap-a&snapshot=snap-b`);
-    await expect(page.getByText('Invalid historical selector')).toBeVisible();
-    const alert = page.getByRole('alert');
-    await expect(alert).toContainText('snap-a');
-    await expect(alert).toContainText('snap-b');
-    await expect(page).toHaveURL(/snapshot=snap-a&snapshot=snap-b$/);
-    expect(await settledAudit(session)).toEqual([]);
-    assertNoForeignNetwork(session, 'a03:invalid');
-  });
-
-  test('the real app origin is used and no other origin is contacted', async ({ page }) => {
-    await installApiMock(page);
-    await page.goto(`${ORIGIN}/cases/${CASE_ID}/pipeline?snapshot=snap-gate-1`);
-    await expect(page.getByText('Unsupported historical view')).toBeVisible();
   });
 });

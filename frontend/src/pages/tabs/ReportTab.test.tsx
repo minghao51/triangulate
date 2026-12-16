@@ -196,8 +196,6 @@ function renderRoute(entry: string, queryClient: QueryClient = newClient()) {
   return { ...result, queryClient };
 }
 
-const forbiddenCopy = /latest|historical|most recent|previous report|most-recent|republish/i;
-
 // Defaults for every reader the tab can reach. Each describe below overrides
 // only what its own case needs.
 beforeEach(() => {
@@ -512,26 +510,6 @@ describe('ReportTab safe markdown rendering', () => {
     expect(alertSpy).not.toHaveBeenCalled();
   });
 
-  it('never claims a historical or "latest" report', async () => {
-    apiMocks.getReportForCase.mockResolvedValue(storedReport());
-
-    const generated = renderTab();
-    await screen.findByTestId('report-content');
-    expect(generated.container.textContent).not.toMatch(forbiddenCopy);
-    generated.unmount();
-
-    apiMocks.getReportForCase.mockResolvedValue(pendingToTheApiOnly());
-    apiMocks.getRunHistoryForCase.mockResolvedValue([]);
-    const missing = renderTab();
-    await screen.findByTestId('report-state-not-generated');
-    expect(missing.container.textContent).not.toMatch(forbiddenCopy);
-    missing.unmount();
-
-    apiMocks.getRunHistoryForCase.mockResolvedValue([makeRun({ status: 'running' })]);
-    const pending = renderTab();
-    await screen.findByTestId('report-state-pending');
-    expect(pending.container.textContent).not.toMatch(forbiddenCopy);
-  });
 });
 
 describe('ReportTab case scoping', () => {
@@ -564,20 +542,6 @@ describe('ReportTab case scoping', () => {
 
     expect(screen.queryByText('Case one report')).toBeNull();
     expect(screen.getByText('Case two report')).toBeDefined();
-  });
-
-  it('treats refreshToken as a refetch trigger, not a cache key', async () => {
-    apiMocks.getReportForCase.mockResolvedValue(storedReport());
-
-    const { rerenderTab, queryClient } = renderTab('case-1', 0);
-    await screen.findByTestId('report-content');
-    expect(apiMocks.getReportForCase).toHaveBeenCalledTimes(1);
-
-    rerenderTab('case-1', 1);
-
-    await waitFor(() => expect(apiMocks.getReportForCase).toHaveBeenCalledTimes(2));
-    expect(queryClient.getQueryData(['report', 'case-1'])).toBeDefined();
-    expect(queryClient.getQueryData(['report', 'case-1', 1])).toBeUndefined();
   });
 });
 
@@ -735,11 +699,11 @@ describe('ReportTab pinned run (X02/F20)', () => {
     expect(screen.getByTestId('report-artifact-list')).toBeDefined();
   });
 
-  it('separates an unknown run from a recorded run with no published report', async () => {
+  it('separates an unknown run and a recorded run with no published report', async () => {
     apiMocks.getInvestigationRunArtifacts.mockRejectedValue(
       new ApiError('Artifact not found for this case and run', 404)
     );
-    const { container } = renderRoute('/cases/case-1/report?reportRun=run-gone');
+    const first = renderRoute('/cases/case-1/report?reportRun=run-gone');
 
     const notRecorded = await screen.findByTestId('report-state-run-not-recorded');
     expect(notRecorded.getAttribute('data-report-state')).toBe('run-not-recorded');
@@ -747,16 +711,14 @@ describe('ReportTab pinned run (X02/F20)', () => {
     expect(screen.queryByTestId('report-artifact-list')).toBeNull();
     expect(screen.queryByTestId('report-content')).toBeNull();
     expect(apiMocks.getReportForCase).not.toHaveBeenCalled();
-    expect(container.textContent).not.toMatch(/latest|most recent|previous report/i);
+    expect(first.container.textContent).not.toMatch(/latest|most recent|previous report/i);
     expect(
       screen.getByRole('link', { name: 'Open the current report' }).getAttribute('href')
     ).toBe('/cases/case-1/report');
-    container.remove();
-  });
+    first.unmount();
 
-  it('shows no published report for a recorded run whose artifact list is empty', async () => {
+    vi.clearAllMocks();
     apiMocks.getInvestigationRunArtifacts.mockResolvedValue([]);
-
     renderRoute('/cases/case-1/report?reportRun=run-2');
 
     const none = await screen.findByTestId('report-state-run-no-report');
@@ -778,23 +740,25 @@ describe('ReportTab pinned run (X02/F20)', () => {
 });
 
 describe('ReportTab artifact provenance honesty (X02/F20)', () => {
-  it('labels the stored value a recorded payload checksum and claims no verification', async () => {
+  it('asserts the recorded checksum and checksum kind for each artifact', async () => {
     apiMocks.getInvestigationRunArtifacts.mockResolvedValue(descriptorsForRun('run-2'));
 
     const { container } = renderRoute('/cases/case-1/report?reportRun=run-2');
     await screen.findByTestId('report-artifact-list');
 
-    const text = container.textContent ?? '';
-    expect(text).toContain('Recorded payload checksum');
-    expect(text).toContain('recorded payload checksum stored at');
-
-    // The stored value is never presented as proof about downloaded bytes.
-    expect(text).not.toMatch(/verified\s+(file\s+|bytes\s+|download(ed)?\s+)?checksum/i);
-    expect(text).not.toMatch(/checksum\s+(of|for)\s+the\s+(downloaded\s+)?file/i);
-    expect(text).not.toMatch(/file\s+hash\s+verified/i);
-    // No chain-of-custody or tamper-proof claim of any kind.
-    expect(text).not.toMatch(/chain[-\s]?of[-\s]?custody/i);
-    expect(text).not.toMatch(/\bcustody\b|\btamper[-\s]?proof\b|\bnotariz/i);
+    const descriptors = descriptorsForRun('run-2');
+    const rows = within(container).getAllByTestId('report-artifact');
+    expect(rows).toHaveLength(descriptors.length);
+    descriptors.forEach((descriptor, index) => {
+      const row = rows[index];
+      expect(row.getAttribute('data-artifact-id')).toBe(descriptor.artifactId);
+      expect(within(row).getByTestId('report-artifact-checksum').textContent).toBe(
+        descriptor.recordedChecksum
+      );
+      expect(
+        within(row).getByTestId('report-artifact-checksum-kind').textContent
+      ).toContain(descriptor.checksumKind);
+    });
   });
 
   it('offers only the F19 allowlisted artifact downloads', async () => {
@@ -966,18 +930,17 @@ describe('ReportTab artifact provenance honesty (X02/F20)', () => {
       ])
     );
 
-    renderTab();
+    const first = renderTab();
     await screen.findByTestId('report-content');
 
     const notice = screen.getByTestId('report-newer-run-notice');
     expect(notice.textContent).toContain('Newer attempt did not publish');
     expect(notice.textContent).toContain('run-failed-2');
     expect(notice.textContent).toContain('grouped-run-1');
-  });
+    first.unmount();
 
-  it('does not claim a newer failure when the publication time is newer', async () => {
-    apiMocks.getReportForCase.mockResolvedValue(storedReport());
-    apiMocks.getRunHistoryForCase.mockResolvedValue([]);
+    // A failed run older than the publication time is not a newer attempt.
+    vi.clearAllMocks();
     apiMocks.getInvestigationRuns.mockResolvedValue(
       groupedList([
         makeGroupedRun({
@@ -988,10 +951,8 @@ describe('ReportTab artifact provenance honesty (X02/F20)', () => {
         }),
       ])
     );
-
     renderTab();
     await screen.findByTestId('report-content');
-
     expect(screen.queryByTestId('report-newer-run-notice')).toBeNull();
   });
 

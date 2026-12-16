@@ -232,37 +232,46 @@ const exportGraph = async (page: import('@playwright/test').Page) => {
   return readExport(page);
 };
 
-test.describe('A02 corroboration graph truth', () => {
-  test('effective relations, filter/export parity and stale-inspector cleanup', async (
-    { page },
-    testInfo
-  ) => {
-    const hygiene = attachPageHygiene(page);
-    const overrides = {
-      claimsOverview: { body: { claims: CLAIMS, narratives: [] } },
-      evidence: { body: EVIDENCE },
-      parties: { body: PARTIES },
+interface NetworkOverrides {
+  claimsOverview: { body: unknown };
+  evidence: { body: unknown };
+  parties: { body: unknown };
+}
+
+const networkOverrides = (): NetworkOverrides => ({
+  claimsOverview: { body: { claims: CLAIMS, narratives: [] } },
+  evidence: { body: EVIDENCE },
+  parties: { body: PARTIES },
+});
+
+const gotoNetwork = async (page: import('@playwright/test').Page) => {
+  await page.goto(`/cases/${CASE_ID}/network`);
+  await expect(
+    page.getByRole('heading', { level: 1, name: 'Corroboration Network' })
+  ).toBeVisible();
+};
+
+/** Capture the exported JSON from the blob URL the app generates. */
+const installExportCapture = async (page: import('@playwright/test').Page) => {
+  await page.addInitScript(() => {
+    const target = window as unknown as { __networkExports: string[] };
+    target.__networkExports = [];
+    const original = URL.createObjectURL.bind(URL);
+    URL.createObjectURL = (blob: Blob) => {
+      void blob
+        .text()
+        .then((text) => target.__networkExports.push(text))
+        .catch(() => undefined);
+      return original(blob);
     };
-    const session = await installApiMock(page, { overrides });
+  });
+};
 
-    // Capture the exported JSON from the blob URL the app generates.
-    await page.addInitScript(() => {
-      const target = window as unknown as { __networkExports: string[] };
-      target.__networkExports = [];
-      const original = URL.createObjectURL.bind(URL);
-      URL.createObjectURL = (blob: Blob) => {
-        void blob
-          .text()
-          .then((text) => target.__networkExports.push(text))
-          .catch(() => undefined);
-        return original(blob);
-      };
-    });
-
-    await page.goto(`/cases/${CASE_ID}/network`);
-    await expect(
-      page.getByRole('heading', { level: 1, name: 'Corroboration Network' })
-    ).toBeVisible();
+test.describe('A02 corroboration graph truth', () => {
+  test('effective relation semantics and labels', async ({ page }, testInfo) => {
+    const hygiene = attachPageHygiene(page);
+    const session = await installApiMock(page, { overrides: networkOverrides() });
+    await gotoNetwork(page);
 
     // --- Presentation: a measurable canvas, not a heading-only gate ---------
     const canvas = page.getByTestId('network-canvas');
@@ -338,6 +347,19 @@ test.describe('A02 corroboration graph truth', () => {
       `/cases/${CASE_ID}`
     );
 
+    hygiene.assertClean(`a02-network-semantics-${testInfo.project.name}`);
+    assertNoForeignNetwork(session, 'a02-network-semantics');
+    expect(session.audit.every((entry) => entry.method === 'GET')).toBe(true);
+  });
+
+  test('filtered canvas and JSON export stay in parity', async ({ page }, testInfo) => {
+    const hygiene = attachPageHygiene(page);
+    const session = await installApiMock(page, { overrides: networkOverrides() });
+    await installExportCapture(page);
+    await gotoNetwork(page);
+    await expect.poll(() => nodeCount(page)).toBe(11);
+    await expect.poll(() => edgeCount(page)).toBe(6);
+
     // --- Export: the whole filtered model, and only intended fields --------
     const full = await exportGraph(page);
     expect(full.scope.filtered).toBe(false);
@@ -401,7 +423,21 @@ test.describe('A02 corroboration graph truth', () => {
     await page.getByRole('checkbox', { name: 'Claim', exact: true }).click();
     await expect.poll(() => nodeCount(page)).toBe(11);
 
-    // --- Replaced query data updates the visible graph --------------------
+    hygiene.assertClean(`a02-network-filter-${testInfo.project.name}`);
+    assertNoForeignNetwork(session, 'a02-network-filter');
+    expect(session.audit.every((entry) => entry.method === 'GET')).toBe(true);
+  });
+
+  test('replaced query data updates the graph and clears a stale inspector', async (
+    { page },
+    testInfo
+  ) => {
+    const hygiene = attachPageHygiene(page);
+    const overrides = networkOverrides();
+    const session = await installApiMock(page, { overrides });
+    await gotoNetwork(page);
+    await expect.poll(() => nodeCount(page)).toBe(11);
+
     await page.getByRole('button', { name: 'Select claim cl-net-reported' }).click();
     await expect(page.getByTestId('network-inspector')).toBeVisible();
 
@@ -422,7 +458,7 @@ test.describe('A02 corroboration graph truth', () => {
           evidence: [],
         } as unknown as (typeof CLAIMS)[number],
       ]),
-    } as never;
+    };
     overrides.evidence.body = EVIDENCE.filter((item) => item.id !== 'ev-net-reported');
 
     // No manual refresh here: the 15s poll is the reader that must pick this up,
@@ -441,6 +477,20 @@ test.describe('A02 corroboration graph truth', () => {
     // 5 claims (one replacement), 4 passages, 1 inferred mention.
     await expect.poll(() => nodeCount(page)).toBe(10);
     await expect.poll(() => edgeCount(page)).toBe(5);
+
+    hygiene.assertClean(`a02-network-poll-${testInfo.project.name}`);
+    assertNoForeignNetwork(session, 'a02-network-poll');
+    expect(session.audit.every((entry) => entry.method === 'GET')).toBe(true);
+  });
+
+  test('375px orders graph and selected evidence before filters and keeps the keyboard rail', async (
+    { page },
+    testInfo
+  ) => {
+    const hygiene = attachPageHygiene(page);
+    const session = await installApiMock(page, { overrides: networkOverrides() });
+    await gotoNetwork(page);
+    await expect.poll(() => nodeCount(page)).toBe(11);
 
     // --- 375px: graph and selected evidence before secondary filters -------
     await page.setViewportSize({ width: 375, height: 812 });
@@ -477,8 +527,8 @@ test.describe('A02 corroboration graph truth', () => {
     const overflow = await assertNoHorizontalOverflow(page, 'a02-network-375');
     expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.innerWidth + 1);
 
-    hygiene.assertClean(`a02-network-${testInfo.project.name}`);
-    assertNoForeignNetwork(session, 'a02-network');
+    hygiene.assertClean(`a02-network-375-${testInfo.project.name}`);
+    assertNoForeignNetwork(session, 'a02-network-375');
     expect(session.audit.every((entry) => entry.method === 'GET')).toBe(true);
   });
 });

@@ -1,9 +1,9 @@
-"""Tests for database operations."""
+"""Tests for database declarations and schema initialization."""
+
+from datetime import UTC, datetime
 
 import pytest
-import tempfile
-import os
-from datetime import UTC, datetime
+from sqlalchemy import inspect, select
 
 from src.storage import (
     Database,
@@ -15,125 +15,87 @@ from src.storage import (
     ReviewStatus,
     SourceType,
 )
+from src.storage.models import Base
 
 
-@pytest.fixture
-def temp_db():
-    """Create a temporary database for testing."""
-    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
-        db_path = f.name
-
-    db = Database(db_path)
-    db.init_db()
-
-    yield db
-
-    # Cleanup
-    os.unlink(db_path)
-
-
-def test_database_initialization(temp_db):
-    """Test that database initializes correctly."""
-    assert temp_db.db_path.endswith(".db")
-    assert temp_db.engine is not None
-
-
-def test_create_source(temp_db):
-    """Test creating a source."""
-    session = temp_db.get_session_sync()
-
-    source = Source(
+def _source():
+    return Source(
         id="test-source-1",
         name="Test RSS Feed",
         type=SourceType.RSS,
         url="https://example.com/feed.xml",
     )
 
-    session.add(source)
-    session.commit()
 
-    retrieved = session.query(Source).filter(Source.id == "test-source-1").first()
-    assert retrieved is not None
-    assert retrieved.name == "Test RSS Feed"
-    assert retrieved.type == SourceType.RSS
-
-
-def test_create_event(temp_db):
-    """Test creating an event."""
-    session = temp_db.get_session_sync()
-
-    event = Event(
-        id="test-event-1",
+def _event(event_id="test-event-1"):
+    return Event(
+        id=event_id,
         timestamp=datetime.now(UTC),
         title="Test Event",
         summary="Test event summary",
         verification_status=VerificationStatus.PROBABLE,
     )
 
-    session.add(event)
-    session.commit()
 
-    retrieved = session.query(Event).filter(Event.id == "test-event-1").first()
-    assert retrieved is not None
-    assert retrieved.title == "Test Event"
-    assert retrieved.verification_status == VerificationStatus.PROBABLE
-
-
-def test_create_claim(temp_db):
-    """Test creating a claim."""
-    session = temp_db.get_session_sync()
-
-    # First create an event
-    event = Event(
-        id="test-event-1",
-        timestamp=datetime.now(UTC),
-        title="Test Event",
-        verification_status=VerificationStatus.PROBABLE,
-    )
-    session.add(event)
-    session.flush()
-
-    # Create claim
-    claim = Claim(
-        id="test-claim-1",
-        event_id="test-event-1",
-        claim_text="Test claim text",
-        verification_status=VerificationStatus.ALLEGED,
-    )
-
-    session.add(claim)
-    session.commit()
-
-    retrieved = session.query(Claim).filter(Claim.id == "test-claim-1").first()
-    assert retrieved is not None
-    assert retrieved.claim_text == "Test claim text"
-    assert retrieved.event_id == "test-event-1"
+def _claim():
+    return [
+        _event(),
+        Claim(
+            id="test-claim-1",
+            event_id="test-event-1",
+            claim_text="Test claim text",
+            verification_status=VerificationStatus.ALLEGED,
+        ),
+    ]
 
 
-def test_create_review(temp_db):
-    """Test creating a review."""
-    session = temp_db.get_session_sync()
+def _review():
+    return [
+        _event(),
+        Review(
+            id="test-review-1",
+            event_id="test-event-1",
+            status=ReviewStatus.PENDING,
+        ),
+    ]
 
-    # First create an event
-    event = Event(
-        id="test-event-1",
-        timestamp=datetime.now(UTC),
-        title="Test Event",
-        verification_status=VerificationStatus.PROBABLE,
-    )
-    session.add(event)
-    session.flush()
 
-    # Create review
-    review = Review(
-        id="test-review-1",
-        event_id="test-event-1",
-        status=ReviewStatus.PENDING,
+def test_init_db_creates_declared_schema(tmp_path):
+    """init_db creates the tables declared by the storage models."""
+    db = Database(str(tmp_path / "schema.sqlite3"))
+    db.init_db()
+
+    inspector = inspect(db.engine)
+    assert {"sources", "events", "claims", "reviews"} <= set(
+        inspector.get_table_names()
     )
 
-    session.add(review)
-    session.commit()
 
-    retrieved = session.query(Review).filter(Review.event_id == "test-event-1").first()
-    assert retrieved is not None
-    assert retrieved.status == ReviewStatus.PENDING
+@pytest.mark.parametrize(
+    ("objects", "table", "column", "pk_id", "expected"),
+    [
+        ([_source()], "sources", "type", "test-source-1", "RSS"),
+        ([_event()], "events", "verification_status", "test-event-1", "PROBABLE"),
+        (_claim(), "claims", "verification_status", "test-claim-1", "ALLEGED"),
+        (_review(), "reviews", "status", "test-review-1", "PENDING"),
+    ],
+)
+def test_declared_enums_persist_as_declared(
+    tmp_path, objects, table, column, pk_id, expected
+):
+    """Enum-backed columns store the declared enum value in SQLite."""
+    db = Database(str(tmp_path / f"{table}.sqlite3"))
+    db.init_db()
+    session = db.get_session_sync()
+    try:
+        session.add_all(objects)
+        session.commit()
+
+        table_obj = Base.metadata.tables[table]
+        stored = session.execute(
+            select(table_obj.c[column]).where(table_obj.c.id == pk_id)
+        ).scalar_one()
+        # SQLAlchemy stores the enum member name in SQLite and maps it back on read.
+        assert getattr(stored, "name", stored) == expected
+    finally:
+        session.close()

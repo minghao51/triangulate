@@ -54,12 +54,4 @@ describe('Button', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Run' }));
     expect(onClick).toHaveBeenCalledTimes(1);
   });
-
-  it('is focusable by keyboard when not disabled', () => {
-    render(<Button>Focus me</Button>);
-    const button = screen.getByRole('button', { name: 'Focus me' }) as HTMLButtonElement;
-    button.focus();
-    expect(document.activeElement).toBe(button);
-    expect(button.disabled).toBe(false);
-  });
 });

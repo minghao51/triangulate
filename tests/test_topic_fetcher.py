@@ -2,7 +2,6 @@
 
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
-from pathlib import Path
 
 from src.ingester.rss import FeedAcquisitionOutcome
 from src.ingester.topic_fetcher import TopicFetcher
@@ -49,93 +48,86 @@ def mock_sources():
 class TestTopicFetcher:
     """Test TopicFetcher class."""
 
-    def test_init(self, config):
-        """Test TopicFetcher initialization."""
-        fetcher = TopicFetcher(config)
-
-        assert fetcher.config == config
-        assert fetcher.data_dir == Path("data/source")
-
-    def test_load_sources_not_found(self, fetcher, tmp_path):
-        """Test loading sources when directory doesn't exist."""
-        fetcher.data_dir = tmp_path / "nonexistent"
-
-        result = fetcher._load_sources("gaza_war")
-
-        assert result == []
-
-    def test_load_sources_no_csv(self, fetcher, tmp_path):
-        """Test loading sources when no CSV file exists."""
-        # Create directory but no CSV
-        conflict_dir = tmp_path / "gaza_war"
-        conflict_dir.mkdir()
-        fetcher.data_dir = tmp_path
-
-        result = fetcher._load_sources("gaza_war")
-
-        assert result == []
-
-    def test_load_sources_success(self, fetcher, tmp_path):
-        """Test successful source loading."""
-        import csv
-
-        # Create test CSV file
-        conflict_dir = tmp_path / "gaza_war"
-        conflict_dir.mkdir()
-
-        csv_file = conflict_dir / "sources.csv"
-        with open(csv_file, "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=["name", "url", "country"])
-            writer.writeheader()
-            writer.writerow({
-                "name": "Test Source",
-                "url": "http://test.com/rss",
-                "country": "Test"
-            })
-
-        fetcher.data_dir = tmp_path
-
-        result = fetcher._load_sources("gaza_war")
-
-        assert len(result) == 1
-        assert result[0]["name"] == "Test Source"
-        assert result[0]["url"] == "http://test.com/rss"
-
     @pytest.mark.asyncio
-    async def test_fetch_articles_by_topic(self, fetcher, mock_sources):
-        """Test fetching articles by topic."""
-        with patch.object(fetcher, '_load_sources', return_value=mock_sources):
-            with patch.object(fetcher, '_fetch_from_sources', new_callable=AsyncMock) as mock_fetch:
-                mock_fetch.return_value = {
-                    "articles": [
-                        {
-                            "title": "Test Article",
-                            "url": "http://test.com/article1",
-                            "content": "Test content",
-                            "published_at": "2024-01-01",
-                            "source": "Reuters"
-                        }
-                    ],
-                    "exceptions": [],
-                }
+    @pytest.mark.parametrize(
+        ("scenario", "expected_sources"),
+        [
+            pytest.param("not_found", [], id="missing-directory"),
+            pytest.param("no_csv", [], id="missing-csv"),
+            pytest.param(
+                "success",
+                [
+                    {
+                        "name": "Test Source",
+                        "url": "http://test.com/rss",
+                        "country": "Test",
+                    }
+                ],
+                id="csv-source",
+            ),
+        ],
+    )
+    async def test_sources_are_loaded_through_the_public_fetch_path(
+        self, fetcher, tmp_path, scenario, expected_sources
+    ):
+        """Source packs are loaded and exposed via the public fetch result."""
+        if scenario == "not_found":
+            fetcher.data_dir = tmp_path / "nonexistent"
+        else:
+            conflict_dir = tmp_path / "gaza_war"
+            conflict_dir.mkdir()
+            fetcher.data_dir = tmp_path
+            if scenario == "success":
+                import csv
 
-                with patch.object(fetcher, '_score_articles', new_callable=AsyncMock) as mock_score:
-                    mock_score.return_value = [
+                with open(conflict_dir / "sources.csv", "w", newline="") as f:
+                    writer = csv.DictWriter(
+                        f, fieldnames=["name", "url", "country"]
+                    )
+                    writer.writeheader()
+                    writer.writerow(
                         {
-                            **mock_fetch.return_value["articles"][0],
-                            "relevance_score": 0.9
+                            "name": "Test Source",
+                            "url": "http://test.com/rss",
+                            "country": "Test",
                         }
-                    ]
-
-                    result = await fetcher.fetch_articles_by_topic(
-                        query="Gaza ceasefire",
-                        conflict="gaza_war",
-                        max_articles=10
                     )
 
-                    assert "articles" in result
-                    assert result["conflict"] == "gaza_war"
-                    assert len(result["articles"]) == 1
+        async def _generate_queries(query, conflict):
+            return [query]
+
+        async def _prioritize(query, conflict, sources):
+            return sources
+
+        fetcher.analyzer.generate_search_queries = _generate_queries
+        fetcher.analyzer.prioritize_sources = _prioritize
+        with patch.object(
+            fetcher, "_fetch_from_sources", new_callable=AsyncMock
+        ) as mock_fetch:
+            mock_fetch.return_value = {
+                "articles": [],
+                "exceptions": [],
+                "source_outcomes": [],
+            }
+            result = await fetcher.fetch_articles_by_topic(
+                query="Gaza ceasefire",
+                conflict="gaza_war",
+                max_articles=10,
+            )
+
+        assert result["conflict"] == "gaza_war"
+        plan = result["source_plan"]
+        if scenario == "success":
+            assert len(plan) == 1
+            assert plan[0]["name"] == expected_sources[0]["name"]
+            assert plan[0]["url"] == expected_sources[0]["url"]
+            assert plan[0]["fetch_strategy"] == "rss"
+        else:
+            assert plan == []
+            assert any(
+                "No source pack available" in item["message"]
+                for item in result["fetch_exceptions"]
+            )
 
     @pytest.mark.asyncio
     async def test_fetch_from_sources_empty(self, fetcher):
@@ -210,20 +202,67 @@ class TestTopicFetcher:
             assert result[0]["relevance_score"] == 0.9
 
     @pytest.mark.asyncio
-    async def test_score_relevance_high(self, fetcher):
-        """Test scoring highly relevant article."""
-        with patch('src.ingester.topic_fetcher.call_llm', new_callable=AsyncMock) as mock_llm:
+    async def test_public_fetch_keeps_high_relevance_article(self, fetcher, tmp_path):
+        """A highly relevant article surfaces through the public fetch result."""
+        conflict_dir = tmp_path / "gaza_war"
+        conflict_dir.mkdir()
+        fetcher.data_dir = tmp_path
+        import csv
+
+        with open(conflict_dir / "sources.csv", "w", newline="") as f:
+            writer = csv.DictWriter(
+                f, fieldnames=["name", "url", "country"]
+            )
+            writer.writeheader()
+            writer.writerow(
+                {
+                    "name": "Reuters",
+                    "url": "http://test.com/rss",
+                    "country": "Test",
+                }
+            )
+
+        async def _generate_queries(query, conflict):
+            return [query]
+
+        async def _prioritize(query, conflict, sources):
+            return sources
+
+        fetcher.analyzer.generate_search_queries = _generate_queries
+        fetcher.analyzer.prioritize_sources = _prioritize
+        article = {
+            "title": "Gaza Ceasefire Agreement Reached",
+            "link": "http://test.com/article1",
+            "content": "Hamas and Israel agree to ceasefire...",
+            "timestamp": "2024-01-01T00:00:00+00:00",
+            "source_name": "Reuters",
+        }
+        feed_outcome = FeedAcquisitionOutcome(
+            source_url="http://test.com/rss",
+            status="success_with_items",
+            attempted=True,
+            articles=[article],
+        )
+        with (
+            patch("src.ingester.topic_fetcher.RSSFeed") as mock_feed_class,
+            patch(
+                "src.ingester.topic_fetcher.call_llm", new_callable=AsyncMock
+            ) as mock_llm,
+        ):
+            mock_feed = MagicMock()
+            mock_feed.fetch_with_outcome.return_value = feed_outcome
+            mock_feed_class.return_value = mock_feed
             mock_llm.return_value = "0.9"
 
-            article = {
-                "title": "Gaza Ceasefire Agreement Reached",
-                "content": "Hamas and Israel agree to ceasefire...",
-                "source": "Reuters"
-            }
+            result = await fetcher.fetch_articles_by_topic(
+                query="Gaza ceasefire",
+                conflict="gaza_war",
+                max_articles=10,
+            )
 
-            result = await fetcher._score_relevance(article, "Gaza ceasefire")
-
-            assert result == 0.9
+        assert len(result["articles"]) == 1
+        assert result["articles"][0]["url"] == "http://test.com/article1"
+        assert result["articles"][0]["relevance_score"] == 0.9
 
     @pytest.mark.asyncio
     async def test_score_relevance_clamping(self, fetcher):

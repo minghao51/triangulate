@@ -679,39 +679,20 @@ class TestSnapshotClaimReader:
                     claim_id=workbench["stable_claim"],
                     snapshot_id=OTHER_SNAPSHOT_ID,
                 )
-        finally:
-            session.close()
-
-    def test_entities_absent_from_the_snapshot_are_not_found(self, workbench):
-        session = db_session()
-        try:
-            assert (
-                read_claim_detail(
-                    session,
-                    case_id=CASE_ID,
-                    claim_id=workbench["live_only_claim"],
-                    snapshot_id=SNAPSHOT_ID,
-                )
-                is None
-            )
-            assert (
-                read_claim_detail(
-                    session,
-                    case_id=CASE_ID,
-                    claim_id="claim-r03b-missing",
-                    snapshot_id=SNAPSHOT_ID,
-                )
-                is None
-            )
-            assert (
+            with pytest.raises(SnapshotNotFound):
                 read_evidence_detail(
                     session,
                     case_id=CASE_ID,
-                    evidence_id="ev-r03b-missing",
-                    snapshot_id=SNAPSHOT_ID,
+                    evidence_id=workbench["stable_evidence"],
+                    snapshot_id="snap-missing",
                 )
-                is None
-            )
+            with pytest.raises(SnapshotNotFound):
+                read_evidence_detail(
+                    session,
+                    case_id=CASE_ID,
+                    evidence_id=workbench["stable_evidence"],
+                    snapshot_id=OTHER_SNAPSHOT_ID,
+                )
         finally:
             session.close()
 
@@ -729,9 +710,17 @@ class TestSnapshotClaimReader:
 
         assert payload is not None
         assert payload["verification_provenance"] == "unknown"
-        rendered = json.dumps(payload).lower()
-        for invented in ("actor", "reviewer", "corroborat", "is_true", "confirmed_by"):
-            assert invented not in rendered
+        assert payload["verification_status"] == "ALLEGED"
+        invented_fields = {
+            "actor",
+            "reviewer",
+            "corroborated_by",
+            "is_true",
+            "confirmed_by",
+        }
+        assert invented_fields.isdisjoint(payload)
+        for passage in payload["passages"]:
+            assert invented_fields.isdisjoint(passage)
 
 
 # ---------------------------------------------------------------------------
@@ -752,10 +741,17 @@ class TestSnapshotEvidenceReader:
             live = read_evidence_detail(
                 session, case_id=CASE_ID, evidence_id=workbench["old_evidence"]
             )
+            stable = read_evidence_detail(
+                session,
+                case_id=CASE_ID,
+                evidence_id=workbench["stable_evidence"],
+                snapshot_id=SNAPSHOT_ID,
+            )
         finally:
             session.close()
 
-        assert payload is not None and live is not None
+        assert payload is not None and live is not None and stable is not None
+        assert stable["capture_metadata"] == {"lineage": {"origin": "rss"}}
         assert payload["snapshot_id"] == SNAPSHOT_ID
         # The frozen pointer, not today's current capture.
         assert payload["current_capture_id"] == workbench["old_capture"]
@@ -810,21 +806,6 @@ class TestSnapshotEvidenceReader:
         assert payload["live_state"]["present"] is True
         assert payload["live_state"]["current_capture_matches_snapshot"] is True
 
-    def test_frozen_capture_metadata_is_served(self, workbench):
-        session = db_session()
-        try:
-            payload = read_evidence_detail(
-                session,
-                case_id=CASE_ID,
-                evidence_id=workbench["stable_evidence"],
-                snapshot_id=SNAPSHOT_ID,
-            )
-        finally:
-            session.close()
-
-        assert payload is not None
-        assert payload["capture_metadata"] == {"lineage": {"origin": "rss"}}
-
     def test_unresolvable_capture_body_is_explicitly_unavailable(self, workbench):
         session = db_session()
         try:
@@ -858,28 +839,42 @@ class TestSnapshotEvidenceReader:
                     right_evidence_id=workbench["right_evidence"],
                     snapshot_id=SNAPSHOT_ID,
                 )
+            session.rollback()
+
+            # A body that cannot be tied to the observation fails closed too.
+            def mutate(payload):
+                for capture in payload.get("captures", []):
+                    if capture.get("id") == workbench["right_capture"]:
+                        capture.pop("textSha256", None)
+
+            _derived_snapshot(
+                session,
+                snapshot_id="snap-r03b-no-hash",
+                run_id="run-r03b-no-hash",
+                sequence=3,
+                mutate=mutate,
+            )
+            evidence = read_evidence_detail(
+                session,
+                case_id=CASE_ID,
+                evidence_id=workbench["right_evidence"],
+                snapshot_id="snap-r03b-no-hash",
+            )
+            with pytest.raises(ComparisonNotFound):
+                read_comparison(
+                    session,
+                    case_id=CASE_ID,
+                    left_evidence_id=workbench["left_evidence"],
+                    right_evidence_id=workbench["right_evidence"],
+                    snapshot_id="snap-r03b-no-hash",
+                )
+            assert evidence is not None
+            assert evidence["unavailable_capture_ids"] == [
+                workbench["right_capture"]
+            ]
+            assert evidence["captures"] == []
         finally:
             session.rollback()
-            session.close()
-
-    def test_unknown_and_cross_case_snapshots_raise(self, workbench):
-        session = db_session()
-        try:
-            with pytest.raises(SnapshotNotFound):
-                read_evidence_detail(
-                    session,
-                    case_id=CASE_ID,
-                    evidence_id=workbench["stable_evidence"],
-                    snapshot_id="snap-missing",
-                )
-            with pytest.raises(SnapshotNotFound):
-                read_evidence_detail(
-                    session,
-                    case_id=CASE_ID,
-                    evidence_id=workbench["stable_evidence"],
-                    snapshot_id=OTHER_SNAPSHOT_ID,
-                )
-        finally:
             session.close()
 
     def test_payload_without_the_additive_fields_still_reads(self, workbench):
@@ -927,45 +922,6 @@ class TestSnapshotEvidenceReader:
         )
         assert evidence["capture_metadata"] == {}
 
-    def test_capture_without_a_recorded_hash_is_unavailable(self, workbench):
-        """A body that cannot be tied to the observation fails closed."""
-
-        def mutate(payload):
-            for capture in payload.get("captures", []):
-                if capture.get("id") == workbench["right_capture"]:
-                    capture.pop("textSha256", None)
-
-        session = db_session()
-        try:
-            _derived_snapshot(
-                session,
-                snapshot_id="snap-r03b-no-hash",
-                run_id="run-r03b-no-hash",
-                sequence=3,
-                mutate=mutate,
-            )
-            evidence = read_evidence_detail(
-                session,
-                case_id=CASE_ID,
-                evidence_id=workbench["right_evidence"],
-                snapshot_id="snap-r03b-no-hash",
-            )
-            with pytest.raises(ComparisonNotFound):
-                read_comparison(
-                    session,
-                    case_id=CASE_ID,
-                    left_evidence_id=workbench["left_evidence"],
-                    right_evidence_id=workbench["right_evidence"],
-                    snapshot_id="snap-r03b-no-hash",
-                )
-        finally:
-            session.rollback()
-            session.close()
-
-        assert evidence is not None
-        assert evidence["unavailable_capture_ids"] == [workbench["right_capture"]]
-        assert evidence["captures"] == []
-
     def test_no_capture_body_is_duplicated_into_the_snapshot(self, workbench):
         session = db_session()
         try:
@@ -1003,6 +959,14 @@ class TestSnapshotComparison:
                 left_evidence_id=workbench["left_evidence"],
                 right_evidence_id=workbench["old_evidence"],
             )
+            # Neither evidence has recorded any claim link at all.
+            no_links = read_comparison(
+                session,
+                case_id=CASE_ID,
+                left_evidence_id=workbench["pair_evidence"],
+                right_evidence_id=workbench["nolink_evidence"],
+                snapshot_id=SNAPSHOT_ID,
+            )
         finally:
             session.close()
 
@@ -1021,6 +985,10 @@ class TestSnapshotComparison:
         # A link added after the observation is never used historically.
         assert workbench["live_only_claim"] not in json.dumps(historical)
         assert any("pinned snapshot observation" in caveat for caveat in historical["caveats"])
+
+        assert no_links["claims"]["total"] == 0
+        assert no_links["left"]["coverage"]["claim_linkage_status"] == "empty"
+        assert no_links["left"]["coverage"]["historical_analysis_available"] is True
 
     def test_contradiction_and_copy_caveats_are_preserved(self, workbench):
         session = db_session()
@@ -1083,24 +1051,6 @@ class TestSnapshotComparison:
                 )
         finally:
             session.close()
-
-    def test_historical_capture_without_links_is_unavailable(self, workbench):
-        session = db_session()
-        try:
-            # Neither evidence has recorded any claim link at all.
-            payload = read_comparison(
-                session,
-                case_id=CASE_ID,
-                left_evidence_id=workbench["pair_evidence"],
-                right_evidence_id=workbench["nolink_evidence"],
-                snapshot_id=SNAPSHOT_ID,
-            )
-        finally:
-            session.close()
-
-        assert payload["claims"]["total"] == 0
-        assert payload["left"]["coverage"]["claim_linkage_status"] == "empty"
-        assert payload["left"]["coverage"]["historical_analysis_available"] is True
 
     def test_live_and_snapshot_agree_on_unchanged_rows(self, workbench):
         session = db_session()
@@ -1173,19 +1123,18 @@ class TestSnapshotHttpContract:
         assert payload["unavailableCaptureIds"] == []
         assert payload["relatedClaims"][0]["claimText"] == FROZEN_CONTESTED_TEXT
 
-    def test_comparison_accepts_the_selector(self, api):
         response = api.get(
             f"/api/cases/{CASE_ID}/comparison",
             params={
                 "left": "ev-r03b-left",
                 "right": "ev-r03b-old",
-                "snapshotId": SNAPSHOT_ID,
+                selector: SNAPSHOT_ID,
             },
         )
         assert response.status_code == 200, response.text
-        payload = response.json()
-        assert payload["snapshotId"] == SNAPSHOT_ID
-        assert _row(payload, FROZEN_CONTESTED_TEXT)["status"] == "shared"
+        comparison = response.json()
+        assert comparison["snapshotId"] == SNAPSHOT_ID
+        assert _row(comparison, FROZEN_CONTESTED_TEXT)["status"] == "shared"
 
     def test_unknown_snapshot_and_absent_entities_are_404(self, api):
         missing_snapshot = api.get(
@@ -1208,6 +1157,38 @@ class TestSnapshotHttpContract:
         )
         assert cross_case.status_code == 404
         assert "not found for case" in cross_case.text
+
+        session = db_session()
+        try:
+            assert (
+                read_claim_detail(
+                    session,
+                    case_id=CASE_ID,
+                    claim_id="claim-r03b-live-only",
+                    snapshot_id=SNAPSHOT_ID,
+                )
+                is None
+            )
+            assert (
+                read_claim_detail(
+                    session,
+                    case_id=CASE_ID,
+                    claim_id="claim-r03b-missing",
+                    snapshot_id=SNAPSHOT_ID,
+                )
+                is None
+            )
+            assert (
+                read_evidence_detail(
+                    session,
+                    case_id=CASE_ID,
+                    evidence_id="ev-r03b-missing",
+                    snapshot_id=SNAPSHOT_ID,
+                )
+                is None
+            )
+        finally:
+            session.close()
 
     def test_malformed_selectors_are_422(self, api):
         conflicting = api.get(

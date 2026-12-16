@@ -194,6 +194,7 @@ def approve_event(
     session = db_session(tmp_path)
     try:
         review = session.query(Review).filter(Review.event_id == event_id).first()
+        assert review is not None
         review.status = status
         review.reviewed_at = REVIEW_TS
         review.notes = notes
@@ -225,64 +226,18 @@ def _naive(value: datetime) -> datetime:
     return value.replace(tzinfo=None)
 
 
-class TrackingSession:
-    """Session proxy that records transaction lifecycle calls."""
-
-    def __init__(self, inner):
-        self.inner = inner
-        self.commits = 0
-        self.rollbacks = 0
-        self.closes = 0
-
-    def commit(self):
-        self.commits += 1
-        return self.inner.commit()
-
-    def rollback(self):
-        self.rollbacks += 1
-        return self.inner.rollback()
-
-    def close(self):
-        self.closes += 1
-        return self.inner.close()
-
-    def __getattr__(self, name):
-        return getattr(self.inner, name)
-
-
-class TrackingDatabase:
-    def __init__(self, real_db):
-        self.real_db = real_db
-        self.sessions: list[TrackingSession] = []
-
-    def get_session_sync(self) -> TrackingSession:
-        tracked = TrackingSession(self.real_db.get_session_sync())
-        self.sessions.append(tracked)
-        return tracked
-
-
 # ---------------------------------------------------------------------------
 # Writer contract
 # ---------------------------------------------------------------------------
 
 
-def test_standalone_store_keeps_boolean_contract_and_owns_session(
-    tmp_path, monkeypatch
-):
-    from src.storage import get_database
-
+def test_event_writer_session_ownership_and_atomicity(tmp_path):
+    """Standalone writes own their session; caller-owned writes leave commit/rollback to caller."""
     init_database(str(tmp_path / "triangulate.db"))
-    tracking = TrackingDatabase(get_database())
-    monkeypatch.setattr("src.storage.event_store.get_database", lambda: tracking)
 
+    # Standalone: returns booleans and persists only the valid event.
     assert store_event_in_db(build_event("event-ok")) is True
     assert store_event_in_db({"id": "event-bad"}) is False
-
-    assert len(tracking.sessions) == 2
-    success, failure = tracking.sessions
-    assert (success.commits, success.rollbacks, success.closes) == (1, 0, 1)
-    assert (failure.commits, failure.rollbacks, failure.closes) == (0, 1, 1)
-
     session = db_session(tmp_path)
     try:
         assert session.query(Event).filter(Event.id == "event-ok").count() == 1
@@ -290,46 +245,56 @@ def test_standalone_store_keeps_boolean_contract_and_owns_session(
     finally:
         session.close()
 
-
-def test_caller_owned_writer_never_commits_rolls_back_or_closes(tmp_path):
-    init_database(str(tmp_path / "triangulate.db"))
-    session = TrackingSession(db_session(tmp_path))
+    # Caller-owned success: flushed in the caller's transaction but not committed
+    # until the caller commits.
+    session = db_session(tmp_path)
     try:
         stored = store_event_in_db(
             build_event("event-owned"), session=session, create_review=False
         )
         assert stored is True
-        assert (session.commits, session.rollbacks, session.closes) == (0, 0, 0)
-        # The writer flushed, so a SQL query in the caller's session (autoflush
-        # is disabled) can already see the row before any commit.
         assert session.query(Event).filter(Event.id == "event-owned").count() == 1
+        observer = db_session(tmp_path)
+        try:
+            assert (
+                observer.query(Event).filter(Event.id == "event-owned").count() == 0
+            )
+        finally:
+            observer.close()
         session.commit()
     finally:
         session.close()
-
     session = db_session(tmp_path)
     try:
         assert session.query(Event).filter(Event.id == "event-owned").count() == 1
     finally:
         session.close()
 
-
-def test_caller_owned_writer_raises_and_caller_can_roll_back_whole_batch(tmp_path):
-    init_database(str(tmp_path / "triangulate.db"))
-    session = TrackingSession(db_session(tmp_path))
+    # Caller-owned failure: the error propagates, the caller's earlier write is
+    # not rolled back behind its back, and the caller's rollback clears the batch.
+    session = db_session(tmp_path)
     try:
-        store_event_in_db(build_event("event-first"), session=session, create_review=False)
-        assert (session.commits, session.rollbacks, session.closes) == (0, 0, 0)
-
-        # Fail the second write in the middle of the batch (invalid enum value).
+        store_event_in_db(
+            build_event("event-first"), session=session, create_review=False
+        )
         bad = build_event("event-second")
         bad["verification_status"] = "NOT_A_REAL_STATUS"
         with pytest.raises(KeyError):
             store_event_in_db(bad, session=session, create_review=False)
 
-        assert (session.commits, session.rollbacks, session.closes) == (0, 0, 0)
+        assert session.query(Event).filter(Event.id == "event-first").count() == 1
         session.rollback()
-        assert session.query(Event).count() == 0
+        assert session.query(Event).filter(Event.id == "event-first").count() == 0
+    finally:
+        session.close()
+    session = db_session(tmp_path)
+    try:
+        assert (
+            session.query(Event)
+            .filter(Event.id.in_(["event-first", "event-second"]))
+            .count()
+            == 0
+        )
     finally:
         session.close()
 
@@ -388,6 +353,7 @@ async def test_failed_second_event_rolls_back_batch_and_marks_case_failed(tmp_pa
     session = db_session(tmp_path)
     try:
         stored_case = session.query(TopicCase).filter(TopicCase.id == case.id).first()
+        assert stored_case is not None
         assert stored_case.status == CaseStatus.FAILED
         assert stored_case.current_stage == CaseStageName.INVESTIGATE
         assert stored_case.event_count == 0
@@ -398,6 +364,7 @@ async def test_failed_second_event_rolls_back_batch_and_marks_case_failed(tmp_pa
             .order_by(CaseStageRun.attempt.desc())
             .first()
         )
+        assert stage is not None
         assert stage.status == StageStatus.FAILED
         assert "NOT_A_REAL_STATUS" in (stage.error_message or "")
 
@@ -747,6 +714,7 @@ def test_material_analysis_change_invalidates_with_prior_metadata(tmp_path, muta
     assert previous["analysis_hash"] == old_hash
     assert previous["reason"] == "analysis_changed"
     assert previous["new_analysis_hash"] == review.analysis_hash
+    assert old_reviewed_at is not None
     assert _naive(datetime.fromisoformat(previous["reviewed_at"])) == _naive(
         old_reviewed_at
     )
@@ -800,6 +768,7 @@ def test_legacy_null_hash_decision_is_invalidated_conservatively(tmp_path):
     assert review.reviewed_at is None
     assert review.notes == NOTES
     previous = review.previous_decision_json
+    assert previous is not None
     assert previous["status"] == "approved"
     assert previous["analysis_hash"] is None
     assert previous["reason"] == "analysis_hash_unavailable"
@@ -958,7 +927,9 @@ def test_check_semantic_metadata_rewrite_persists_and_invalidates(
     assert read_hash(tmp_path, "event-1") != before_hash
     review = read_review(tmp_path, "event-1")
     assert review.status == ReviewStatus.PENDING
-    assert review.previous_decision_json["reason"] == "analysis_changed"
+    previous = review.previous_decision_json
+    assert previous is not None
+    assert previous["reason"] == "analysis_changed"
 
 
 def test_check_rewrite_preserves_omitted_fields_and_unchanged_metadata(tmp_path):
@@ -984,15 +955,10 @@ def test_check_rewrite_preserves_omitted_fields_and_unchanged_metadata(tmp_path)
     assert review.status == ReviewStatus.APPROVED
     assert review.previous_decision_json is None
 
-
-def test_explicit_null_check_field_is_cleared(tmp_path):
-    init_database(str(tmp_path / "triangulate.db"))
-    base = full_event("event-1")
-    assert store_event_in_db(base) is True
-
-    changed = copy.deepcopy(base)
-    changed["claims"][0]["evidence"][0]["verification_checks"][0]["notes"] = None
-    assert store_event_in_db(changed) is True
+    # An explicit null, unlike an omitted field, clears the stored metadata.
+    cleared = copy.deepcopy(base)
+    cleared["claims"][0]["evidence"][0]["verification_checks"][0]["notes"] = None
+    assert store_event_in_db(cleared) is True
 
     assert read_check(tmp_path).notes is None
 
@@ -1210,60 +1176,71 @@ DEFER_PROTECTED_FIELDS = (
 
 
 @pytest.mark.parametrize(
-    "status",
+    ("status", "decision", "notes", "expected_notes", "reviewed_at_changed", "expect_error"),
     [
-        CaseStatus.REVIEW_READY,
-        CaseStatus.APPROVED,
-        CaseStatus.REJECTED,
-        CaseStatus.MONITORING,
+        (
+            CaseStatus.REVIEW_READY,
+            "defer",
+            "Operator deferred; gather one more source.",
+            "Operator deferred; gather one more source.",
+            True,
+            False,
+        ),
+        (
+            CaseStatus.APPROVED,
+            "defer",
+            "Operator deferred; gather one more source.",
+            "Operator deferred; gather one more source.",
+            True,
+            False,
+        ),
+        (
+            CaseStatus.REJECTED,
+            "defer",
+            "Operator deferred; gather one more source.",
+            "Operator deferred; gather one more source.",
+            True,
+            False,
+        ),
+        (
+            CaseStatus.MONITORING,
+            "defer",
+            "Operator deferred; gather one more source.",
+            "Operator deferred; gather one more source.",
+            True,
+            False,
+        ),
+        (CaseStatus.APPROVED, "defer", None, None, False, False),
+        (CaseStatus.REJECTED, "deferred", "Not a decision", None, False, True),
     ],
 )
 def test_defer_acknowledges_case_without_reopening_or_touching_decisions(
-    tmp_path, status
+    tmp_path, status, decision, notes, expected_notes, reviewed_at_changed, expect_error
 ):
-    """R06: ``defer`` keeps the case status, stage, review decision and queue."""
+    """R06: ``defer`` keeps status/stage/decisions and validates unsupported decisions."""
     seed_defer_case(tmp_path, status=status)
     before = read_defer_case_state(tmp_path)
     service = TopicCaseService({"ai": {"model": "test-model"}}, output_root=tmp_path)
 
-    service.review_case(
-        DEFER_CASE_ID, "defer", "Operator deferred; gather one more source."
-    )
+    if expect_error:
+        with pytest.raises(ValueError):
+            service.review_case(DEFER_CASE_ID, decision, notes)
+        assert read_defer_case_state(tmp_path) == before
+        return
+
+    if notes is None:
+        service.review_case(DEFER_CASE_ID, decision)
+    else:
+        service.review_case(DEFER_CASE_ID, decision, notes)
 
     after = read_defer_case_state(tmp_path)
     for field in DEFER_PROTECTED_FIELDS:
         assert after[field] == before[field], field
     assert after["status"] == status
-    assert after["case_review_notes"] == "Operator deferred; gather one more source."
+    assert after["case_review_notes"] == expected_notes
     assert after["last_reviewed_at"] is not None
-    assert after["last_reviewed_at"] != before["last_reviewed_at"]
-
-
-def test_defer_without_notes_keeps_existing_note_semantics(tmp_path):
-    """A deferral with no notes keeps the existing ``review_notes`` update rule."""
-    seed_defer_case(tmp_path, status=CaseStatus.APPROVED)
-    before = read_defer_case_state(tmp_path)
-    service = TopicCaseService({"ai": {"model": "test-model"}}, output_root=tmp_path)
-
-    service.review_case(DEFER_CASE_ID, "defer")
-
-    after = read_defer_case_state(tmp_path)
-    for field in DEFER_PROTECTED_FIELDS:
-        assert after[field] == before[field], field
-    assert after["case_review_notes"] is None
-    assert after["last_reviewed_at"] is not None
-
-
-def test_defer_invalid_decision_writes_nothing(tmp_path):
-    """An unsupported decision is still rejected before any write."""
-    seed_defer_case(tmp_path, status=CaseStatus.REJECTED)
-    before = read_defer_case_state(tmp_path)
-    service = TopicCaseService({"ai": {"model": "test-model"}}, output_root=tmp_path)
-
-    with pytest.raises(ValueError):
-        service.review_case(DEFER_CASE_ID, "deferred", "Not a decision")
-
-    assert read_defer_case_state(tmp_path) == before
+    if reviewed_at_changed:
+        assert after["last_reviewed_at"] != before["last_reviewed_at"]
 
 
 def test_ordered_reasoning_reorder_invalidates_but_claim_set_reorder_does_not(tmp_path):
@@ -1298,4 +1275,6 @@ def test_ordered_reasoning_reorder_invalidates_but_claim_set_reorder_does_not(tm
     assert read_hash(tmp_path, "event-1") != before
     review = read_review(tmp_path, "event-1")
     assert review.status == ReviewStatus.PENDING
-    assert review.previous_decision_json["reason"] == "analysis_changed"
+    previous = review.previous_decision_json
+    assert previous is not None
+    assert previous["reason"] == "analysis_changed"

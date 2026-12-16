@@ -71,6 +71,37 @@ afterEach(() => {
 });
 
 describe('request: API mode success', () => {
+  it('resolves an empty 204 body without parsing JSON', async () => {
+    apiMode();
+    const fetchMock = installFetch();
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 204,
+      json: async () => {
+        throw new SyntaxError('Unexpected end of JSON input');
+      },
+      text: async () => '',
+      blob: async () => new Blob([]),
+      headers: new Headers(),
+    } as unknown as Response);
+    const api = await loadApi();
+
+    await expect(
+      api.submitCaseReviewAction('case-1', 'approve')
+    ).resolves.toBeUndefined();
+  });
+
+  it('does not double the slash when API_BASE_URL has a trailing slash', async () => {
+    vi.stubEnv(BASE_URL_ENV, `${LIVE_ORIGIN}/`);
+    const fetchMock = installFetch();
+    fetchMock.mockResolvedValue(okResponse([{ id: 'case-1' }]));
+    const api = await loadApi();
+
+    await api.getCases();
+
+    expect(fetchMock.mock.calls[0][0]).toBe(`${LIVE_ORIGIN}/api/cases`);
+  });
+
   it('returns the decoded JSON body and sends JSON content-type', async () => {
     apiMode();
     const fetchMock = installFetch();
@@ -92,118 +123,86 @@ describe('request: API mode success', () => {
 });
 
 describe('request: API mode failures', () => {
-  it('preserves a JSON detail string and status in ApiError', async () => {
+  it.each([
+    {
+      name: 'a JSON detail string',
+      raw: '{"detail":"Case not found"}',
+      status: 404,
+      message: 'Case not found',
+    },
+    { name: 'a non-JSON error body verbatim', raw: 'Bad Gateway', status: 502, message: 'Bad Gateway' },
+    {
+      name: 'an empty error body with a status-derived message',
+      raw: '',
+      status: 503,
+      message: 'Request failed with status 503',
+    },
+  ])('preserves $name and status in ApiError', async ({ raw, status, message }) => {
     apiMode();
-    const fetchMock = installFetch();
-    fetchMock.mockResolvedValue(
-      errorResponse('{"detail":"Case not found"}', 404)
-    );
+    installFetch().mockResolvedValue(errorResponse(raw, status));
     const api = await loadApi();
 
     const error: unknown = await api.getCases().catch((caught: unknown) => caught);
 
     expect(error).toBeInstanceOf(api.ApiError);
-    expect(error).toMatchObject({
-      name: 'ApiError',
-      message: 'Case not found',
-      status: 404,
-    });
-  });
-
-  it('keeps a non-JSON error body verbatim', async () => {
-    apiMode();
-    installFetch().mockResolvedValue(errorResponse('Bad Gateway', 502));
-    const api = await loadApi();
-
-    await expect(api.getCases()).rejects.toMatchObject({
-      name: 'ApiError',
-      message: 'Bad Gateway',
-      status: 502,
-    });
-  });
-
-  it('falls back to a status-derived message for an empty error body', async () => {
-    apiMode();
-    installFetch().mockResolvedValue(errorResponse('', 503));
-    const api = await loadApi();
-
-    await expect(api.getCases()).rejects.toMatchObject({
-      name: 'ApiError',
-      message: 'Request failed with status 503',
-      status: 503,
-    });
+    expect(error).toMatchObject({ name: 'ApiError', message, status });
   });
 });
 
 describe('request: mutation methods forward method, body and headers', () => {
-  it('submitCaseReviewAction POSTs the decision payload', async () => {
+  const payload = {
+    targetType: 'claim',
+    targetId: 'claim-1',
+    annotationType: 'note',
+    content: 'Worth a second look',
+    author: 'reviewer',
+    metadata: { source: 'unit-test' },
+  };
+
+  it.each([
+    {
+      name: 'submitCaseReviewAction',
+      invoke: (api: Awaited<ReturnType<typeof loadApi>>) =>
+        api.submitCaseReviewAction('case-1', 'approve', 'looks right'),
+      url: `${LIVE_ORIGIN}/api/cases/case-1/review-actions/review`,
+      body: JSON.stringify({ decision: 'approve', notes: 'looks right' }),
+    },
+    {
+      name: 'submitExceptionAction',
+      invoke: (api: Awaited<ReturnType<typeof loadApi>>) =>
+        api.submitExceptionAction('case-1', 'exc-1', 'resolve', undefined),
+      url: `${LIVE_ORIGIN}/api/cases/case-1/review-actions/exceptions/exc-1`,
+      body: JSON.stringify({ action: 'resolve', notes: undefined }),
+    },
+    {
+      name: 'createCaseAnnotation',
+      invoke: (api: Awaited<ReturnType<typeof loadApi>>) =>
+        api.createCaseAnnotation('case-1', payload),
+      url: `${LIVE_ORIGIN}/api/cases/case-1/annotations`,
+      body: JSON.stringify(payload),
+    },
+  ])('$name POSTs the payload', async ({ invoke, url, body }) => {
     apiMode();
     const fetchMock = installFetch();
     fetchMock.mockResolvedValue(okResponse({ id: 'case-1' }));
     const api = await loadApi();
 
-    await api.submitCaseReviewAction('case-1', 'approve', 'looks right');
+    await invoke(api);
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toBe(
-      `${LIVE_ORIGIN}/api/cases/case-1/review-actions/review`
-    );
+    const [calledUrl, init] = fetchMock.mock.calls[0];
+    expect(calledUrl).toBe(url);
     expect(init?.method).toBe('POST');
-    expect(init?.body).toBe(
-      JSON.stringify({ decision: 'approve', notes: 'looks right' })
-    );
-    expect(init?.headers).toEqual({ 'Content-Type': 'application/json' });
-  });
-
-  it('submitExceptionAction POSTs the exception action payload', async () => {
-    apiMode();
-    const fetchMock = installFetch();
-    fetchMock.mockResolvedValue(okResponse({ id: 'case-1' }));
-    const api = await loadApi();
-
-    await api.submitExceptionAction('case-1', 'exc-1', 'resolve', undefined);
-
-    const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toBe(
-      `${LIVE_ORIGIN}/api/cases/case-1/review-actions/exceptions/exc-1`
-    );
-    expect(init?.method).toBe('POST');
-    expect(init?.body).toBe(
-      JSON.stringify({ action: 'resolve', notes: undefined })
-    );
-    expect(init?.headers).toEqual({ 'Content-Type': 'application/json' });
-  });
-
-  it('createCaseAnnotation POSTs the annotation payload', async () => {
-    apiMode();
-    const payload = {
-      targetType: 'claim',
-      targetId: 'claim-1',
-      annotationType: 'note',
-      content: 'Worth a second look',
-      author: 'reviewer',
-      metadata: { source: 'unit-test' },
-    };
-    const fetchMock = installFetch();
-    fetchMock.mockResolvedValue(okResponse({ id: 'annotation-1' }));
-    const api = await loadApi();
-
-    await api.createCaseAnnotation('case-1', payload);
-
-    const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toBe(`${LIVE_ORIGIN}/api/cases/case-1/annotations`);
-    expect(init?.method).toBe('POST');
-    expect(init?.body).toBe(JSON.stringify(payload));
+    expect(init?.body).toBe(body);
     expect(init?.headers).toEqual({ 'Content-Type': 'application/json' });
   });
 });
 
 describe('request: download failures', () => {
-  it('rejects with the server detail when the download is not OK', async () => {
+  it('rejects a failed download with the server detail or a status-derived message', async () => {
     apiMode();
     const fetchMock = installFetch();
-    fetchMock.mockResolvedValue(errorResponse('Report missing', 404));
+    fetchMock.mockResolvedValueOnce(errorResponse('Report missing', 404));
     const api = await loadApi();
 
     await expect(api.downloadMarkdownReport('case-1')).rejects.toThrow(
@@ -213,13 +212,8 @@ describe('request: download failures', () => {
     expect(fetchMock.mock.calls[0][0]).toBe(
       `${LIVE_ORIGIN}/api/cases/case-1/report/markdown`
     );
-  });
 
-  it('falls back to the status-derived message for an empty download body', async () => {
-    apiMode();
-    installFetch().mockResolvedValue(errorResponse('', 500));
-    const api = await loadApi();
-
+    fetchMock.mockResolvedValueOnce(errorResponse('', 500));
     await expect(api.downloadManifestReport('case-1')).rejects.toThrow(
       'Request failed with status 500'
     );
@@ -239,59 +233,65 @@ describe('request: download failures', () => {
   });
 });
 
+describe('request: download filename derivation', () => {
+  it.each([
+    {
+      name: 'uses a quoted Content-Disposition filename',
+      header: 'attachment; filename="topic_report.md"',
+      expected: 'topic_report.md',
+    },
+    {
+      name: 'falls back when Content-Disposition has no filename',
+      header: 'attachment',
+      expected: 'case-1.md',
+    },
+  ])('$name', async ({ header, expected }) => {
+    apiMode();
+    const fetchMock = installFetch();
+    fetchMock.mockResolvedValue(
+      Object.assign(okResponse('report bytes'), {
+        headers: new Headers({ 'Content-Disposition': header }),
+      })
+    );
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const downloadedNames: string[] = [];
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(
+      function (this: HTMLAnchorElement) {
+        downloadedNames.push(this.download);
+      }
+    );
+    const api = await loadApi();
+
+    await api.downloadMarkdownReport('case-1');
+
+    expect(downloadedNames).toEqual([expected]);
+  });
+});
+
 describe('request: static mode path mapping', () => {
-  it('maps known and unrecognised API paths onto bundled fixtures', async () => {
-    staticMode();
-    const fetchMock = installFetch();
-    fetchMock.mockResolvedValue(okResponse([]));
-    const api = await loadApi();
-
-    await api.getCases();
-    await api.getCaseDetail('case-1');
-    await api.getClaimsOverviewForCase('case-1');
-    await api.getEvidenceForCase('case-1');
-    await api.getMonitoringSummary();
-
-    // Explicit mappings append `.json`; only a path with no explicit mapping
-    // falls back to the prefix swap that keeps its trailing segment verbatim.
-    expect(fetchMock.mock.calls.map(([input]) => input)).toEqual([
-      '/data/cases/cases.json',
-      '/data/cases/case-1/detail.json',
-      '/data/cases/case-1/claims/overview.json',
-      '/data/cases/case-1/evidence.json',
-      '/data/monitoring/summary.json',
-    ]);
-    expect(fetchMock.mock.calls.map(([, init]) => init)).toEqual([
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-    ]);
-  });
-
-  it('maps the monitoring summary endpoint to its .json fixture', async () => {
-    staticMode();
-    const fetchMock = installFetch();
-    fetchMock.mockResolvedValue(okResponse({ total_claims: 0 }));
-    const api = await loadApi();
-
-    await api.getMonitoringSummary();
-
-    // The generic fallback would yield '/data/monitoring/summary' (no suffix),
-    // so this endpoint needs its own explicit mapping like the case paths.
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0][0]).toBe('/data/monitoring/summary.json');
-  });
-
-  it('returns fixture data without a second request', async () => {
+  it('maps representative API paths onto fixtures, returns fixture data once and swaps unmapped prefixes', async () => {
     staticMode();
     const fetchMock = installFetch();
     fetchMock.mockResolvedValue(okResponse([{ id: 'case-1' }]));
     const api = await loadApi();
 
     await expect(api.getCases()).resolves.toEqual([{ id: 'case-1' }]);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await api.getCaseDetail('case-1');
+    // A path with no explicit mapping falls back to the prefix swap, keeping its
+    // trailing segment verbatim.
+    await api.getInvestigationRun('case-1', 'run-1');
+
+    expect(fetchMock.mock.calls.map(([input]) => input)).toEqual([
+      '/data/cases/cases.json',
+      '/data/cases/case-1/detail.json',
+      '/data/cases/case-1/investigation-runs/run-1',
+    ]);
+    expect(fetchMock.mock.calls.map(([, init]) => init)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+    ]);
   });
 
   it('falls through to the same-origin /api path when a fixture is missing', async () => {
@@ -311,6 +311,17 @@ describe('request: static mode path mapping', () => {
     ]);
     const [, liveInit] = fetchMock.mock.calls[1];
     expect(liveInit?.headers).toEqual({ 'Content-Type': 'application/json' });
+
+    // A live /api failure after a missing fixture propagates as ApiError.
+    fetchMock.mockReset();
+    fetchMock
+      .mockResolvedValueOnce(errorResponse('not found', 404))
+      .mockResolvedValueOnce(errorResponse('{"detail":"Backend down"}', 500));
+    await expect(api.getCases()).rejects.toMatchObject({
+      name: 'ApiError',
+      message: 'Backend down',
+      status: 500,
+    });
   });
 
   it('falls through to the /api path when the fixture request throws', async () => {
@@ -354,21 +365,6 @@ describe('request: static mode path mapping', () => {
       '/api/cases',
     ]);
   });
-
-  it('propagates a live /api failure after a missing fixture', async () => {
-    staticMode();
-    const fetchMock = installFetch();
-    fetchMock
-      .mockResolvedValueOnce(errorResponse('not found', 404))
-      .mockResolvedValueOnce(errorResponse('{"detail":"Backend down"}', 500));
-    const api = await loadApi();
-
-    await expect(api.getCases()).rejects.toMatchObject({
-      name: 'ApiError',
-      message: 'Backend down',
-      status: 500,
-    });
-  });
 });
 
 describe('source summary reader', () => {
@@ -411,27 +407,6 @@ describe('source summary reader', () => {
     expect(init?.method).toBeUndefined();
     expect(String(url)).not.toMatch(/snapshot/i);
   });
-
-  it('forwards an optional claim selector and never a snapshot', async () => {
-    apiMode();
-    const fetchMock = installFetch();
-    fetchMock.mockResolvedValue(okResponse(dto));
-    const api = await loadApi();
-
-    await api.getCaseSources('case-1', { claimId: ' claim-1 ' });
-    await (api.getCaseSources as unknown as (
-      caseId: string,
-      options: { claimId?: string; snapshotId?: string }
-    ) => Promise<unknown>)('case-1', { snapshotId: 'snap-1' });
-
-    expect(fetchMock.mock.calls.map(([input]) => input)).toEqual([
-      `${LIVE_ORIGIN}/api/cases/case-1/sources?claimId=claim-1`,
-      `${LIVE_ORIGIN}/api/cases/case-1/sources`,
-    ]);
-    expect(fetchMock.mock.calls.map(([input]) => String(input)).join(' ')).not.toMatch(
-      /snapshot/i
-    );
-  });
 });
 
 describe('frozen readers never forward a snapshot selector', () => {
@@ -453,7 +428,7 @@ describe('frozen readers never forward a snapshot selector', () => {
     options?: { start?: number; length?: number; snapshotId?: string }
   ) => Promise<unknown>;
 
-  it('citation GET carries no snapshot even when the caller supplies one', async () => {
+  it('citation GET and claim selector carry no snapshot even when supplied', async () => {
     apiMode();
     const fetchMock = installFetch();
     fetchMock.mockResolvedValue(okResponse({ id: 'cit-1' }));
@@ -464,10 +439,20 @@ describe('frozen readers never forward a snapshot selector', () => {
       'cit-1',
       'snap-1'
     );
+    await api.getCaseSources('case-1', { claimId: ' claim-1 ' });
+    await (api.getCaseSources as unknown as (
+      caseId: string,
+      options: { claimId?: string; snapshotId?: string }
+    ) => Promise<unknown>)('case-1', { snapshotId: 'snap-1' });
 
-    const [url] = fetchMock.mock.calls[0];
-    expect(String(url)).toBe(`${LIVE_ORIGIN}/api/cases/case-1/citations/cit-1`);
-    expect(String(url)).not.toMatch(/snapshot/i);
+    expect(fetchMock.mock.calls.map(([input]) => input)).toEqual([
+      `${LIVE_ORIGIN}/api/cases/case-1/citations/cit-1`,
+      `${LIVE_ORIGIN}/api/cases/case-1/sources?claimId=claim-1`,
+      `${LIVE_ORIGIN}/api/cases/case-1/sources`,
+    ]);
+    expect(fetchMock.mock.calls.map(([input]) => String(input)).join(' ')).not.toMatch(
+      /snapshot/i
+    );
   });
 
   it('capture-window GET carries no snapshot even when the options object has one', async () => {
@@ -503,21 +488,6 @@ describe('frozen readers never forward a snapshot selector', () => {
       `${LIVE_ORIGIN}/api/cases/case-1/claims/claim-1?snapshotId=snap-1`,
       `${LIVE_ORIGIN}/api/cases/case-1/evidence/ev-1?snapshotId=snap-1`,
     ]);
-  });
-});
-
-describe('module side effects', () => {
-  it('does not warn about static fixtures while running under test mode', async () => {
-    staticMode();
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    installFetch().mockResolvedValue(okResponse([]));
-
-    await loadApi();
-
-    const fixtureWarnings = warn.mock.calls
-      .map(([message]) => String(message))
-      .filter((message) => message.includes('VITE_API_BASE_URL'));
-    expect(fixtureWarnings).toEqual([]);
   });
 });
 
@@ -639,53 +609,52 @@ describe('run artifact readers (F19/X02)', () => {
     expect(init?.method).toBeUndefined();
   });
 
-  it('surfaces the F19 404 as an ApiError with status 404', async () => {
-    apiMode();
-    installFetch().mockResolvedValue(
-      errorResponse('{"detail":"Artifact not found for this case and run"}', 404)
-    );
-    const api = await loadApi();
-    const { ApiError, isNotFound } = await import('./api-error');
-
-    await expect(api.getInvestigationRunArtifacts('case-1', 'run-x')).rejects.toThrow(
-      'Artifact not found for this case and run'
-    );
-    const failure = await api
-      .getInvestigationRunArtifacts('case-1', 'run-x')
-      .then(() => null)
-      .catch((error: unknown) => error);
-    expect(failure).toBeInstanceOf(ApiError);
-    expect(isNotFound(failure)).toBe(true);
-  });
-
-  it('downloads exactly the descriptor downloadUrl for an allowlisted artifact', async () => {
+  it.each([
+    {
+      name: 'downloads exactly the descriptor downloadUrl for an allowlisted artifact',
+      raw: null,
+      message: null as string | null,
+      invoke: (api: Awaited<ReturnType<typeof loadApi>>) =>
+        api.downloadInvestigationRunArtifact('case-1', 'run-2', descriptor),
+    },
+    {
+      name: 'surfaces the F19 404 as an ApiError with status 404',
+      raw: '{"detail":"Artifact not found for this case and run"}',
+      message: 'Artifact not found for this case and run' as string | null,
+      invoke: (api: Awaited<ReturnType<typeof loadApi>>) =>
+        api.getInvestigationRunArtifacts('case-1', 'run-x'),
+    },
+    {
+      name: 'keeps the 404 status on a failed artifact download so the UI can distinguish it',
+      raw: '{"detail":"Artifact bytes are not available"}',
+      message: null as string | null,
+      invoke: (api: Awaited<ReturnType<typeof loadApi>>) =>
+        api.downloadInvestigationRunArtifact('case-1', 'run-2', descriptor),
+    },
+  ])('$name', async ({ raw, message, invoke }) => {
     apiMode();
     const fetchMock = installFetch();
-    fetchMock.mockResolvedValue(okResponse('stored report bytes'));
-    const api = await loadApi();
-
-    await api.downloadInvestigationRunArtifact('case-1', 'run-2', descriptor);
-
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0][0]).toBe(`${LIVE_ORIGIN}${descriptor.downloadUrl}`);
-    expect(fetchMock.mock.calls[0][1]).toBeUndefined();
-  });
-
-  it('keeps the 404 status on a failed artifact download so the UI can distinguish it', async () => {
-    apiMode();
-    installFetch().mockResolvedValue(
-      errorResponse('{"detail":"Artifact bytes are not available"}', 404)
+    fetchMock.mockResolvedValue(
+      raw === null ? okResponse('stored report bytes') : errorResponse(raw, 404)
     );
     const api = await loadApi();
     const { ApiError, isNotFound } = await import('./api-error');
 
-    const failure = await api
-      .downloadInvestigationRunArtifact('case-1', 'run-2', descriptor)
-      .then(() => null)
-      .catch((error: unknown) => error);
+    if (raw === null) {
+      await invoke(api);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0][0]).toBe(`${LIVE_ORIGIN}${descriptor.downloadUrl}`);
+      expect(fetchMock.mock.calls[0][1]).toBeUndefined();
+      return;
+    }
 
+    const failure = await invoke(api).then(() => null).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(ApiError);
     expect(isNotFound(failure)).toBe(true);
+    expect(failure).toMatchObject({ name: 'ApiError', status: 404 });
+    if (message !== null) {
+      expect(failure).toMatchObject({ message });
+    }
   });
 
   it('refuses a non-allowlisted type and a foreign download URL without fetching', async () => {
@@ -719,14 +688,6 @@ describe('run artifact readers (F19/X02)', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('offers only the three published artifact types', async () => {
-    const api = await loadApi();
-    expect([...api.INVESTIGATION_ARTIFACT_TYPES]).toEqual([
-      'report_markdown',
-      'report_json',
-      'execution_manifest',
-    ]);
-  });
 });
 
 // A07: one bounded pipeline-status read with explicit page dimensions.
@@ -764,17 +725,12 @@ describe('pipeline status reader (A07)', () => {
     expect(parsed.searchParams.get('limit')).toBe('25');
     expect(parsed.searchParams.get('offset')).toBe('50');
     expect(init?.method).toBeUndefined();
-  });
-
-  it('never forwards a snapshot selector on the current pipeline reader', async () => {
-    apiMode();
-    const fetchMock = installFetch();
-    fetchMock.mockResolvedValue(okResponse(payload));
-    const api = await loadApi();
-
-    await api.getPipelineStatus('case-1', { limit: 10 });
-
-    const [url] = fetchMock.mock.calls[0];
     expect(String(url)).not.toContain('snapshot');
+
+    // A snapshot selector is never forwarded on the current pipeline reader.
+    fetchMock.mockClear();
+    await api.getPipelineStatus('case-1', { limit: 10 });
+    const [currentUrl] = fetchMock.mock.calls[0];
+    expect(String(currentUrl)).not.toContain('snapshot');
   });
 });

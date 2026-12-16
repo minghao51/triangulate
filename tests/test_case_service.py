@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from sqlalchemy import select
 
 from src.cases import TopicCaseService
 from src.storage import (
@@ -17,9 +18,12 @@ from src.storage import (
     EvidenceArtifactLink,
     EvidenceItem,
     Event,
+    FactAllegationType,
     IntakeItem,
+    Narrative,
     OsintArtifact,
     Party,
+    PartyInvestigation,
     Review,
     ReviewAnnotation,
     ReviewAuditEntry,
@@ -187,6 +191,34 @@ async def test_case_lifecycle_and_party_routing(monkeypatch, tmp_path):
         assert event is not None
         assert event.verification_status.value == "CONTESTED"
 
+        # The contested event is routed through the party workflow and its
+        # arbitration outcome is persisted on the claim and investigation rows.
+        arbitrated = session.execute(
+            select(Claim).where(
+                Claim.event_id == event.id,
+                Claim.claim_text == "Claim routed through arbiter",
+            )
+        ).scalars().first()
+        assert arbitrated is not None
+        assert arbitrated.verification_status == VerificationStatus.CONTESTED
+        assert arbitrated.fact_allegation_type == FactAllegationType.FACT
+        assert arbitrated.arbiter_reasoning == "Conflicting positions"
+        assert arbitrated.party_positions == {"Alpha": "SUPPORTS", "Beta": "CONTESTS"}
+        assert arbitrated.controversy_score == 0.8
+
+        investigation = session.execute(
+            select(PartyInvestigation).where(
+                PartyInvestigation.event_id == event.id,
+                PartyInvestigation.party_name == "Alpha",
+            )
+        ).scalars().first()
+        assert investigation is not None
+        assert investigation.party_stance == "Supports"
+        assert investigation.investigation_data == {
+            "claims_supported": [0],
+            "claims_contested": [],
+        }
+
         review = session.query(Review).filter(Review.event_id == event.id).first()
         assert review is not None
         assert review.status == ReviewStatus.PENDING
@@ -320,18 +352,31 @@ def test_case_evaluation_and_monitoring_summary(tmp_path):
     summary = service.get_case_evaluation_summary("case-1")
     monitoring = service.get_monitoring_summary()
 
-    assert evaluation["summary"]["overall_score"] >= 0
+    assert evaluation["status"] == "completed"
+    assert evaluation["id"]
+    assert evaluation["metrics"]["claims_total"] == 1
+    assert evaluation["metrics"]["evidence_total"] == 1
+    assert evaluation["metrics"]["open_exceptions"] == 1
     assert summary["latest"]["id"] == evaluation["id"]
+    assert summary["latest"]["summary"] == evaluation["summary"]
+    assert summary["latest"]["metrics"] == evaluation["metrics"]
+    assert [item["id"] for item in summary["history"]] == [evaluation["id"]]
+    # One open queue exception and two open review items are distinct counters.
     assert monitoring["review"]["open_exceptions"] == 1
+    assert monitoring["review"]["backlog"] == 2
+    assert monitoring["evaluation"]["recent_runs"] == 1
+    assert monitoring["evaluation"]["avg_overall_score"] == evaluation["summary"]["overall_score"]
 
     session = init_database(str(tmp_path / "triangulate.db")).get_session_sync()
     try:
-        assert (
+        persisted = (
             session.query(EvaluationRun)
             .filter(EvaluationRun.case_id == "case-1")
-            .count()
-            >= 1
+            .all()
         )
+        assert [run.id for run in persisted] == [evaluation["id"]]
+        assert persisted[0].summary_json == evaluation["summary"]
+        assert persisted[0].metrics_json == evaluation["metrics"]
     finally:
         session.close()
 
@@ -431,55 +476,7 @@ async def test_monitor_cycle_deduplicates_articles(monkeypatch, tmp_path):
         articles = session.query(CaseArticle).filter(CaseArticle.case_id == first.id).all()
         assert len(articles) == 1
         assert articles[0].is_new == 0
-    finally:
-        session.close()
-
-
-@pytest.mark.asyncio
-async def test_monitor_cycle_deduplicates_evidence(monkeypatch, tmp_path):
-    """Repeated runs should reuse equivalent evidence rows for the same article."""
-    service = make_service(tmp_path)
-
-    async def fake_fetch(*args, **kwargs):
-        return {
-            "articles": [
-                {
-                    "url": "https://example.com/a",
-                    "title": "Article A",
-                    "source": "Example",
-                    "published_at": "2026-03-08T12:00:00+00:00",
-                    "content": "Alpha and Beta disagree.",
-                    "relevance_score": 0.9,
-                }
-            ],
-            "conflict": "ukraine_war",
-            "queries_generated": ["alpha beta dispute"],
-            "sources_used": ["Example"],
-            "articles_fetched": 1,
-            "articles_processed": 1,
-        }
-
-    async def fake_process(article):
-        return {
-            "id": "temporary",
-            "timestamp": datetime(2026, 3, 8, 12, 0, tzinfo=UTC),
-            "title": article["title"],
-            "summary": article["content"][:500],
-            "verification_status": "PROBABLE",
-            "claims": [{"claim": "Claim", "who": ["Alpha"], "verification_status": "PROBABLE"}],
-            "narratives": [{"cluster_id": "0", "stance_summary": "Narrative", "claim_count": 1}],
-            "parties": [{"canonical_name": "Alpha", "aliases": ["Alpha"]}],
-        }
-
-    monkeypatch.setattr(service.topic_fetcher, "fetch_articles_by_topic", fake_fetch)
-    monkeypatch.setattr(service.ai_workflow, "process_article", fake_process)
-
-    case = await service.run_case(query="Alpha evidence", output_dir=tmp_path, monitor_mode=True)
-    await service.run_case(query="Alpha evidence", output_dir=tmp_path, monitor_mode=True)
-
-    session = init_database(str(tmp_path / "triangulate.db")).get_session_sync()
-    try:
-        evidence = session.query(EvidenceItem).filter(EvidenceItem.case_id == case.id).all()
+        evidence = session.query(EvidenceItem).filter(EvidenceItem.case_id == first.id).all()
         assert len(evidence) == 1
     finally:
         session.close()
@@ -645,8 +642,17 @@ async def test_case_details_include_non_numeric_cluster_ids(monkeypatch, tmp_pat
     detail = service.get_case_details(case.id)
 
     assert detail is not None
-    assert detail["narratives"]
-    assert detail["narratives"][0]["cluster_id"].endswith(":topic-12")
+    narratives = detail["narratives"]
+    assert len(narratives) == 1
+    assert narratives[0]["stance_summary"] == "Narrative"
+    session = init_database(str(tmp_path / "triangulate.db")).get_session_sync()
+    try:
+        stored = session.query(Narrative).all()
+        assert len(stored) == 1
+        assert narratives[0]["cluster_id"] == stored[0].cluster_id
+        assert "topic-12" in stored[0].cluster_id
+    finally:
+        session.close()
 
 
 @pytest.mark.asyncio
@@ -863,6 +869,7 @@ def test_review_case_transitions(tmp_path):
     session = init_database(str(tmp_path / "triangulate.db")).get_session_sync()
     try:
         review = session.query(Review).filter(Review.id == "review-1").first()
+        assert review is not None
         assert review.status == ReviewStatus.APPROVED
     finally:
         session.close()
@@ -899,21 +906,16 @@ async def test_blocked_automation_stops_after_each_stage(monkeypatch, tmp_path):
     assert rerun.status == CaseStatus.REVIEW_READY
     assert rerun.current_stage == CaseStageName.RETRIEVE
 
-
-@pytest.mark.asyncio
-async def test_safe_automation_pauses_when_exceptions_remain(tmp_path):
-    service = make_service(tmp_path)
-
-    case = await service.run_case(
+    # Safe automation also pauses after bootstrap while open exceptions remain.
+    safe_case = await service.run_case(
         query="Needs manual gate",
         output_dir=tmp_path,
         conflict="ukraine_war",
         automation_mode="safe",
     )
-
-    assert case.status == CaseStatus.REVIEW_READY
-    assert case.current_stage == CaseStageName.BOOTSTRAP
-    assert case.metadata_json["manual_gate"]["stage"] == "BOOTSTRAP"
+    assert safe_case.status == CaseStatus.REVIEW_READY
+    assert safe_case.current_stage == CaseStageName.BOOTSTRAP
+    assert safe_case.metadata_json["manual_gate"]["stage"] == "BOOTSTRAP"
 
 
 def test_update_exception_status_marks_exception_resolved(tmp_path):

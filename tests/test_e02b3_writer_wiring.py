@@ -31,16 +31,15 @@ import pytest
 
 from src.cases.service import TopicCaseService, _claim_signature
 from src.storage import (
-    CaseArticle,
     CaseStatus,
     Claim,
     ClaimCitation,
     ClaimEvidenceLink,
     EvidenceCapture,
+    EvidenceItem,
     Review,
     ReviewStatus,
     TopicCase,
-    VerificationStatus,
     init_database,
 )
 from src.storage.citations import (
@@ -281,6 +280,40 @@ def read_hash(tmp_path, event_id: str) -> str:
         session.close()
 
 
+async def refresh_aggregates_via_public_intake(
+    service: TopicCaseService, monkeypatch, *, case_id: str = "case-1"
+) -> dict[str, Any]:
+    """Trigger the aggregate recompute through the public intake queue path.
+
+    ``process_intake_queue`` processes an item attached to the case and the
+    resulting commit refreshes the case metrics, which recomputes the stored
+    claim aggregates. The stubbed workflow returns no event so the existing
+    stored rows are untouched.
+    """
+
+    async def fake_process(article: dict[str, Any]) -> None:
+        return None
+
+    monkeypatch.setattr(service.ai_workflow, "process_article", fake_process)
+    queued = service.ingest_articles(
+        [
+            {
+                "url": "https://example.com/aggregate-refresh",
+                "title": "Aggregate refresh",
+                "source_name": "Refresh",
+                "content": "refresh body",
+                "source_type": "rss",
+            }
+        ],
+        capture_type="rss",
+        case_id=case_id,
+    )
+    summary = await service.process_intake_queue(intake_ids=[queued[0].id])
+    assert summary == {"processed": 1, "failed": 0, "selected": 1}
+    details = service.get_case_details(case_id)
+    assert details is not None
+    return details
+
 # ---------------------------------------------------------------------------
 # 1. Validated exact collector quotation persists capture/citation/span
 # ---------------------------------------------------------------------------
@@ -370,6 +403,7 @@ def test_validated_collector_quotation_persists_span_and_citation(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("body", "quote", "scope_end"),
     [
@@ -387,8 +421,8 @@ def test_validated_collector_quotation_persists_span_and_citation(
         ),
     ],
 )
-def test_invalid_quotation_persists_diagnostic_and_no_citation(
-    tmp_path, body, quote, scope_end
+async def test_invalid_quotation_persists_diagnostic_and_no_citation(
+    tmp_path, monkeypatch, body, quote, scope_end
 ):
     ensure_case(tmp_path)
     event = build_event(
@@ -418,15 +452,15 @@ def test_invalid_quotation_persists_diagnostic_and_no_citation(
         assert stored(link, "start_char") is None
         assert stored(link, "end_char") is None
         assert stored(link, "assessment_metadata")["diagnostic_reason"]
-
-        service = TopicCaseService({"ai": {"model": "test-model"}}, output_root=tmp_path)
-        service._recompute_case_claim_aggregates(session, "case-1")
-        session.commit()
-        claim = session.query(Claim).one()
-        assert stored(claim, "support_count") == 0
-        assert stored(claim, "oppose_count") == 0
     finally:
         session.close()
+
+    service = TopicCaseService({"ai": {"model": "test-model"}}, output_root=tmp_path)
+    details = await refresh_aggregates_via_public_intake(service, monkeypatch)
+    claims = details["claims"]
+    assert len(claims) == 1
+    assert claims[0]["support_count"] == 0
+    assert claims[0]["oppose_count"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -489,7 +523,8 @@ def test_legacy_payload_without_case_or_capture_still_writes_links(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_collector_reported_by_does_not_increment_support(tmp_path):
+@pytest.mark.asyncio
+async def test_collector_reported_by_does_not_increment_support(tmp_path, monkeypatch):
     ensure_case(tmp_path)
     body = "The bridge closed at noon. The bridge reopened at midnight."
     quote = "The bridge closed at noon."
@@ -509,22 +544,19 @@ def test_collector_reported_by_does_not_increment_support(tmp_path):
     )
     assert store_event_in_db(event, case_id="case-1", create_review=False) is True
 
-    session = db_session(tmp_path)
-    try:
-        service = TopicCaseService({"ai": {"model": "test-model"}}, output_root=tmp_path)
-        service._recompute_case_claim_aggregates(session, "case-1")
-        session.commit()
-        link = session.query(ClaimEvidenceLink).one()
-        claim = session.query(Claim).one()
-        assert stored(link, "relation") == "reported_by"
-        assert stored(claim, "support_count") == 0
-        assert stored(claim, "oppose_count") == 0
-    finally:
-        session.close()
+    service = TopicCaseService({"ai": {"model": "test-model"}}, output_root=tmp_path)
+    details = await refresh_aggregates_via_public_intake(service, monkeypatch)
+    claims = details["claims"]
+    assert len(claims) == 1
+    claim = claims[0]
+    assert claim["evidence"][0]["relation"] == "reported_by"
+    assert claim["support_count"] == 0
+    assert claim["oppose_count"] == 0
 
 
-def test_explicit_versioned_assessments_count_once_and_never_promote_status(
-    tmp_path,
+@pytest.mark.asyncio
+async def test_explicit_versioned_assessments_count_once_and_never_promote_status(
+    tmp_path, monkeypatch
 ):
     ensure_case(tmp_path)
     body = "The bridge closed at noon. Then it stayed open."
@@ -581,18 +613,6 @@ def test_explicit_versioned_assessments_count_once_and_never_promote_status(
     session = db_session(tmp_path)
     try:
         assert session.query(ClaimEvidenceLink).count() == 3
-        service = TopicCaseService({"ai": {"model": "test-model"}}, output_root=tmp_path)
-        service._recompute_case_claim_aggregates(session, "case-1")
-        session.commit()
-        stored_claims = session.query(Claim).order_by(Claim.id.asc()).all()
-        assert [stored(claim, "support_count") for claim in stored_claims] == [1, 1]
-        assert [stored(claim, "oppose_count") for claim in stored_claims] == [1, 1]
-        # Verification status is a human/model classification, never derived from
-        # quotation presence, alignment or aggregate counts.
-        assert all(
-            stored(claim, "verification_status") == VerificationStatus.ALLEGED
-            for claim in stored_claims
-        )
         link = (
             session.query(ClaimEvidenceLink)
             .filter(ClaimEvidenceLink.evidence_id == "evidence-support")
@@ -604,6 +624,28 @@ def test_explicit_versioned_assessments_count_once_and_never_promote_status(
         assert stored(link, "assessment_version") == "review-v1"
     finally:
         session.close()
+
+    service = TopicCaseService({"ai": {"model": "test-model"}}, output_root=tmp_path)
+    details = await refresh_aggregates_via_public_intake(service, monkeypatch)
+    claims = details["claims"]
+    assert len(claims) == 2
+    assert all(
+        (claim["support_count"], claim["oppose_count"]) == (1, 1)
+        for claim in claims
+    )
+    # Verification status is a human/model classification, never derived from
+    # quotation presence, alignment or aggregate counts.
+    assert all(claim["verification_status"] == "ALLEGED" for claim in claims)
+    support_link = next(
+        item
+        for claim in claims
+        for item in claim["evidence"]
+        if item["id"] == "evidence-support"
+    )
+    assert support_link["relation"] == "supports"
+    assert support_link["alignment_status"] == "exact"
+    assert support_link["assessment_origin"] == "human"
+    assert support_link["assessment_version"] == "review-v1"
 
 
 # ---------------------------------------------------------------------------
@@ -821,60 +863,143 @@ def test_ids_times_and_row_order_do_not_affect_the_hash(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_build_event_evidence_does_not_invent_relation_or_confidence(tmp_path):
+@pytest.mark.asyncio
+async def test_event_evidence_does_not_invent_relation_or_confidence(
+    tmp_path, monkeypatch
+):
+    ensure_case(tmp_path)
     service = TopicCaseService({"ai": {"model": "test-model"}}, output_root=tmp_path)
-    case = TopicCase(
-        id="case-1",
-        query="q",
-        slug="case-1-slug",
-        status=CaseStatus.INVESTIGATING,
-        metadata_json={},
-    )
-    article = CaseArticle(
-        id="article-1",
+
+    async def fake_process(article: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": "temporary",
+            "timestamp": EVENT_TS,
+            "title": article["title"],
+            "summary": "Summary",
+            "verification_status": "ALLEGED",
+            "claims": [
+                {
+                    "claim": "The bridge closed at noon.",
+                    "verification_status": "ALLEGED",
+                }
+            ],
+            "narratives": [],
+            "parties": [],
+            "party_investigations": [],
+        }
+
+    monkeypatch.setattr(service.ai_workflow, "process_article", fake_process)
+    queued = service.ingest_articles(
+        [
+            {
+                "url": "https://example.com/article",
+                "title": "Article title",
+                "source_name": "Example",
+                "content": "Projection body",
+                "source_type": "rss",
+            }
+        ],
+        capture_type="rss",
         case_id="case-1",
-        url="https://example.com/article",
-        title="Article title",
-        source="Example",
-        published_at="2026-03-08T12:00:00+00:00",
-        fingerprint="fingerprint-1",
-        content="Projection body",
-        raw_payload={},
     )
+    summary = await service.process_intake_queue(intake_ids=[queued[0].id])
+    assert summary == {"processed": 1, "failed": 0, "selected": 1}
 
-    evidence = service._build_event_evidence(
-        case, article, {"title": "Article title", "source_name": "Example"}
-    )
+    session = db_session(tmp_path)
+    try:
+        evidence = session.query(EvidenceItem).one()
+        link = session.query(ClaimEvidenceLink).one()
+        assert stored(evidence, "content") == "Projection body"
+        assert stored(evidence, "verification_status") == "UNVERIFIED"
+        assert stored(link, "relation") == "uncertain"
+        assert stored(link, "confidence_score") is None
+        assert stored(link, "source_diversity_rank") == 1
+    finally:
+        session.close()
 
-    assert len(evidence) == 1
-    item = evidence[0]
-    assert "relation" not in item
-    assert "confidence_score" not in item
-    assert item["source_diversity_rank"] == 1
-    assert item["content"] == "Projection body"
-    assert item["verification_status"] == "UNVERIFIED"
+    details = service.get_case_details("case-1")
+    assert details is not None
+    assert len(details["claims"]) == 1
+    claim_evidence = details["claims"][0]["evidence"]
+    assert len(claim_evidence) == 1
+    assert claim_evidence[0]["relation"] == "uncertain"
+    assert claim_evidence[0]["confidence_score"] is None
+    assert claim_evidence[0]["source_diversity_rank"] == 1
 
 
-def test_augment_claims_leaves_support_and_opposition_at_zero(tmp_path):
+@pytest.mark.asyncio
+async def test_claim_augmentation_leaves_support_and_opposition_at_zero(
+    tmp_path, monkeypatch
+):
+    ensure_case(tmp_path)
     service = TopicCaseService({"ai": {"model": "test-model"}}, output_root=tmp_path)
-    attachments = [
-        {"id": "evidence-1", "publisher": "Outlet One"},
-        {"id": "evidence-2", "publisher": "Outlet Two"},
-    ]
-    claim = {"claim": "The bridge closed at noon.", "verification_status": "ALLEGED"}
+    claim_text = "The bridge closed at noon."
 
-    augmented = service._augment_claims_with_evidence(
-        [claim], attachments, [], "event-1"
+    async def fake_process(article: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": "temporary",
+            "timestamp": EVENT_TS,
+            "title": article["title"],
+            "summary": "Summary",
+            "verification_status": "ALLEGED",
+            "claims": [
+                {
+                    "claim": claim_text,
+                    "verification_status": "ALLEGED",
+                    # Fabricated attachment-derived counts must be discarded.
+                    "support_count": 7,
+                    "oppose_count": 4,
+                    "source_diversity_count": 9,
+                }
+            ],
+            "narratives": [],
+            "parties": [],
+            "party_investigations": [],
+        }
+
+    monkeypatch.setattr(service.ai_workflow, "process_article", fake_process)
+    queued = service.ingest_articles(
+        [
+            {
+                "url": "https://example.com/attachments-one",
+                "title": "Article one",
+                "source_name": "Outlet One",
+                "content": "The bridge closed at noon.",
+                "source_type": "rss",
+            },
+            {
+                "url": "https://example.com/attachments-two",
+                "title": "Article two",
+                "source_name": "Outlet Two",
+                "content": "The bridge closed at noon.",
+                "source_type": "rss",
+            },
+        ],
+        capture_type="rss",
+        case_id="case-1",
     )
+    summary = await service.process_intake_queue(
+        intake_ids=[item.id for item in queued]
+    )
+    assert summary == {"processed": 2, "failed": 0, "selected": 2}
 
-    assert len(augmented) == 1
-    result = augmented[0]
-    assert result["support_count"] == 0
-    assert result["oppose_count"] == 0
+    details = service.get_case_details("case-1")
+    assert details is not None
+    claims = details["claims"]
+    assert len(claims) == 2
+    assert all(claim["support_count"] == 0 for claim in claims)
+    assert all(claim["oppose_count"] == 0 for claim in claims)
     # Observed distinct publishers across the event's attachments, not support.
-    assert result["source_diversity_count"] == 2
-    assert result["evidence"] == attachments
-    assert result["claim_signature"] == _claim_signature(claim["claim"])
+    assert all(claim["source_diversity_count"] == 2 for claim in claims)
+    assert all(
+        claim["claim_signature"] == _claim_signature(claim_text)
+        for claim in claims
+    )
+    assert all(len(claim["evidence"]) == 1 for claim in claims)
+    evidence_ids = {
+        item["id"] for claim in claims for item in claim["evidence"]
+    }
+    assert len(evidence_ids) == 2
 
 
 # ---------------------------------------------------------------------------

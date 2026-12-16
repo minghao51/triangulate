@@ -172,26 +172,35 @@ def test_missing_index_is_explicit_capability_state_and_migration_completes(tmp_
     path = str(tmp_path / "no-fts.sqlite")
     db = Database(path)
     db.init_db()
-    manager = MigrationManager(path)
-    for migration in MIGRATIONS[:-1]:
-        manager.apply_migration(migration)
+    run_migrations(path)
+    with db.get_session_sync() as session:
+        assert probe_search_capability(session).available
 
-    raw = manager.db.engine.raw_connection()
-    raw.set_authorizer(
-        lambda action, arg1, arg2, database, trigger: (
-            sqlite3.SQLITE_DENY
-            if action == sqlite3.SQLITE_CREATE_VTABLE
-            else sqlite3.SQLITE_OK
-        )
-    )
-    raw.close()
-    with pytest.raises(Exception, match="not authorized"):
-        manager.apply_migration(MIGRATIONS[-1])
-    assert manager.get_current_version() == 14
-    with manager.db.get_session_sync() as session:
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("DROP TABLE case_search_index")
+        connection.commit()
+    finally:
+        connection.close()
+    with db.get_session_sync() as session:
         capability = probe_search_capability(session)
         assert capability.available is False
-        assert capability.reason == "FTS5 module is available, but case_search_index is missing (migration 15 is not applied)."
+        assert capability.reason is not None
+        assert "case_search_index is missing" in capability.reason
+
+    # Make the index migration pending again and verify a normal migration run
+    # completes: applying migrations must restore a usable capability.
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute(
+            "DELETE FROM _migrations WHERE version = (SELECT MAX(version) FROM _migrations)"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    run_migrations(path)
+    with db.get_session_sync() as session:
+        assert probe_search_capability(session).available
 
 
 def _event_payload(event_id, *, claim_text: str | None = "Claimable claim phrase", body="Current capture phrase"): 
@@ -267,8 +276,7 @@ def test_osint_service_indexes_standalone_evidence_idempotently(tmp_path, monkey
         session.commit()
     artifact = tmp_path / "artifact.txt"
     artifact.write_text("Standalone capture searchable phrase", encoding="utf-8")
-    service = TopicCaseService.__new__(TopicCaseService)
-    monkeypatch.setattr(service, "_refresh_case_metrics", lambda *_args: None)
+    service = TopicCaseService({"ai": {"model": "test-model"}}, output_root=tmp_path)
     service.ingest_osint_artifact(tool="test-tool", file_path=artifact, case_id="OSINT")
     with db.get_session_sync() as session:
         first = _dump(session)
@@ -318,10 +326,12 @@ def test_legacy_v14_migration_15_creates_working_index(tmp_path):
         assert session.execute(text("SELECT count(*) FROM case_search_index WHERE body MATCH 'migration'")).scalar() == 1
 
 
-def test_signature_backfill_resynchronizes_claim_metadata(tmp_path):
-    from src.cases._support import _recompute_case_claim_aggregates
+def test_signature_backfill_resynchronizes_claim_metadata(tmp_path, monkeypatch):
+    import src.cases.service as case_service_module
+    from src.cases.service import TopicCaseService
 
     db = _db(tmp_path)
+    monkeypatch.setattr(case_service_module, "get_database", lambda: db)
     with db.get_session_sync() as session:
         session.add(TopicCase(id="sig-case", query="sig", slug="sig", status=CaseStatus.DISCOVERING))
         event = Event(id="sig-event", timestamp=datetime.now(timezone.utc), title="Signature",
@@ -334,24 +344,27 @@ def test_signature_backfill_resynchronizes_claim_metadata(tmp_path):
         session.flush()
         sync_event_index(session, event.id)
         assert session.execute(text("SELECT signature FROM case_search_index WHERE entity_id='sig-claim'")).scalar() == ""
-        _recompute_case_claim_aggregates(session, "sig-case")
-        stored_signature = session.execute(text("SELECT signature FROM case_search_index WHERE entity_id='sig-claim'")).scalar()
+        session.commit()
+
+    artifact = tmp_path / "artifact.txt"
+    artifact.write_text("OSINT refresh trigger", encoding="utf-8")
+    service = TopicCaseService({"ai": {"model": "test-model"}}, output_root=tmp_path)
+    service.ingest_osint_artifact(tool="test-tool", file_path=artifact, case_id="sig-case")
+
+    with db.get_session_sync() as session:
+        claim = session.query(Claim).filter(Claim.id == "sig-claim").first()
+        stored_signature = session.execute(
+            text("SELECT signature FROM case_search_index WHERE entity_id='sig-claim'")
+        ).scalar()
+        assert claim.claim_signature
         assert stored_signature == claim.claim_signature
-        assert stored_signature
 
 
 def test_probe_propagates_database_errors(tmp_path, monkeypatch):
     db = _db(tmp_path)
     with db.get_session_sync() as session:
-        original_execute = session.execute
-        calls = 0
-
         def broken_execute(*args, **kwargs):
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                raise RuntimeError("database I/O failure")
-            return original_execute(*args, **kwargs)
+            raise RuntimeError("database I/O failure")
 
         monkeypatch.setattr(session, "execute", broken_execute)
         with pytest.raises(RuntimeError, match="database I/O failure"):
@@ -359,12 +372,23 @@ def test_probe_propagates_database_errors(tmp_path, monkeypatch):
 
 
 def test_probe_distinguishes_missing_fts5_module(tmp_path, monkeypatch):
-    import src.storage.search as search
+    from src.storage.search import SearchCapability
 
     db = _db(tmp_path)
     with db.get_session_sync() as session:
-        monkeypatch.setattr(search, "_fts5_module_available", lambda _session: False)
+        real_execute = session.execute
+
+        class _MissingModuleResult:
+            def first(self):
+                return None
+
+        def execute_without_fts5(statement, *args, **kwargs):
+            if "pragma_module_list" in str(statement):
+                return _MissingModuleResult()
+            return real_execute(statement, *args, **kwargs)
+
+        monkeypatch.setattr(session, "execute", execute_without_fts5)
         capability = probe_search_capability(session)
-        assert capability == search.SearchCapability(
+        assert capability == SearchCapability(
             False, "SQLite FTS5 module is not compiled into this SQLite build."
         )

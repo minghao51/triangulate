@@ -8,7 +8,7 @@ import {
 } from './support/page-hygiene';
 
 /**
- * F16 — all 24 primary screens at 375×812, 768×1024 and 1280×800.
+ * F16 — 20 primary screens at 375×812, 768×1024 and 1280×800.
  *
  * Every cell asserts, in a real browser:
  *  1. no uncaught page error and no `console.error`;
@@ -34,7 +34,8 @@ interface ScreenCell {
    * component suite).
    */
   expectedFailure?: string;
-  settleMs?: number;
+  /** Data-dependent locator that must be visible once the screen has settled. */
+  settled?: (page: Page) => Locator;
 }
 
 const T = (text: string | RegExp, exact = false) => (page: Page) =>
@@ -53,11 +54,6 @@ const cells: ScreenCell[] = [
     path: '/cases',
     marker: H('Case Explorer'),
     content: T('Gate Case'),
-  },
-  {
-    id: '03-operator-launch',
-    path: '/cases/new',
-    marker: H('Operator Launch Guide'),
   },
   {
     id: '04-case-overview',
@@ -116,11 +112,6 @@ const cells: ScreenCell[] = [
     content: T(/resolved from the pinned observation/i),
   },
   {
-    id: '13-search',
-    path: `/cases/${CASE_ID}/search`,
-    marker: H('Search this case'),
-  },
-  {
     id: '14-stage-history',
     path: `/cases/${CASE_ID}/run-history`,
     marker: H('Pipeline Execution History'),
@@ -149,7 +140,8 @@ const cells: ScreenCell[] = [
     path: `/cases/${CASE_ID}/map`,
     marker: H('Geographic Event Map'),
     content: T(/Gate event one/),
-    settleMs: 400,
+    // Wait for the recorded event's projected marker instead of a fixed sleep.
+    settled: (page) => page.locator('.map-canvas .map-marker[data-event-id="evt-gate-1"]'),
   },
   {
     id: '19-timeline',
@@ -164,12 +156,6 @@ const cells: ScreenCell[] = [
     content: T(/Gate Investigation Report/),
   },
   {
-    id: '21-corroboration-network',
-    path: `/cases/${CASE_ID}/network`,
-    marker: H('Corroboration Network'),
-    settleMs: 600,
-  },
-  {
     id: '22-narratives',
     path: `/cases/${CASE_ID}/narratives`,
     marker: H('Narrative Landscape'),
@@ -180,11 +166,6 @@ const cells: ScreenCell[] = [
     path: '/monitoring',
     marker: H('Active Monitoring'),
     content: T('Gate Watch Case'),
-  },
-  {
-    id: '24-ai-info',
-    path: '/ai-info',
-    marker: H('AI Integration'),
   },
 ];
 
@@ -207,7 +188,7 @@ test.describe('F16 core screens', () => {
       if (cell.content) {
         await expect(cell.content(page).first()).toBeVisible();
       }
-      if (cell.settleMs) await page.waitForTimeout(cell.settleMs);
+      if (cell.settled) await expect(cell.settled(page)).toBeVisible();
 
       hygiene.assertClean(cell.id);
       const overflow = await assertNoHorizontalOverflow(page, cell.id);

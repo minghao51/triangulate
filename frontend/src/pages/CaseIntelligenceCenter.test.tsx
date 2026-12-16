@@ -102,6 +102,18 @@ function renderCaseRoute(initialEntry: string) {
   );
 }
 
+/** Observable consumer of the shared case store, used to verify release. */
+const StoreProbe = () => {
+  const activeCase = useCaseStore((state) => state.activeCase);
+  const caseDetail = useCaseStore((state) => state.caseDetail);
+  return (
+    <div data-testid="store-probe">
+      {activeCase ? activeCase.query : 'no active case'}|
+      {caseDetail ? caseDetail.case.id : 'no case detail'}
+    </div>
+  );
+};
+
 describe('CaseIntelligenceCenter routes', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -220,14 +232,6 @@ describe('CaseIntelligenceCenter routes', () => {
     expect(await screen.findByRole('heading', { name: heading })).toBeDefined();
     expect(screen.queryByText('Tab not found')).toBeNull();
   });
-
-  it('shows "No saved evaluation" instead of inventing one when none is recorded', async () => {
-    renderCaseRoute('/cases/case-12345678');
-
-    expect(await screen.findByText('No saved evaluation')).toBeDefined();
-    expect(screen.queryByText('Pending')).toBeNull();
-    expect(screen.queryByText('Not recorded')).toBeNull();
-  });
 });
 
 describe('CaseIntelligenceCenter failure and case-switch states', () => {
@@ -320,16 +324,22 @@ describe('CaseIntelligenceCenter failure and case-switch states', () => {
     expect(storeState().caseDetail?.case.id).toBe('case-BBBBBBBB');
   });
 
-  it('clears the shared store when the case workspace unmounts', async () => {
+  it('releases the shared case state to other views when the workspace unmounts', async () => {
     apiMocks.getCaseDetail.mockResolvedValue(baseCaseDetail);
 
     const { unmount } = renderCaseRoute('/cases/case-12345678');
     expect(await screen.findByRole('heading', { name: 'Operator Commands' })).toBeDefined();
-    expect(storeState().activeCase?.id).toBe('case-12345678');
+
+    const probe = render(<StoreProbe />);
+    expect(screen.getByTestId('store-probe').textContent).toBe('Example Case|case-12345678');
 
     unmount();
-    await waitFor(() => expect(storeState().activeCase).toBeNull());
-    expect(storeState().caseDetail).toBeNull();
+    await waitFor(() =>
+      expect(screen.getByTestId('store-probe').textContent).toBe(
+        'no active case|no case detail'
+      )
+    );
+    probe.unmount();
   });
 });
 
@@ -362,38 +372,46 @@ describe('CaseIntelligenceCenter grouped navigation', () => {
     apiMocks.getReviewActivityForCase.mockResolvedValue({ auditEntries: [], annotations: [] });
   });
 
-  it('exposes exactly five group headings and sixteen link destinations', async () => {
+  it('lists the named grouped destinations and marks one active destination', async () => {
     renderCaseRoute('/cases/case-12345678');
 
     const nav = await screen.findByRole('navigation', { name: 'Case views' });
 
-    const groupHeadings = Array.from(nav.querySelectorAll('h2')).map((node) => node.textContent);
-    expect(groupHeadings).toEqual(['Start', 'Evidence', 'Context', 'Review & Output', 'Activity']);
+    for (const group of ['Start', 'Evidence', 'Context', 'Review & Output', 'Activity']) {
+      expect(within(nav).getByRole('heading', { name: group })).toBeDefined();
+    }
     // Group headings are not navigation targets themselves.
-    expect(screen.queryByRole('link', { name: 'Start' })).toBeNull();
-    expect(screen.queryByRole('link', { name: 'Review & Output' })).toBeNull();
+    expect(within(nav).queryByRole('link', { name: 'Start' })).toBeNull();
+    expect(within(nav).queryByRole('link', { name: 'Review & Output' })).toBeNull();
 
-    const links = Array.from(nav.querySelectorAll('a'));
-    expect(links).toHaveLength(16);
-    const hrefs = links.map((link) => link.getAttribute('href'));
-    expect(hrefs).toEqual([
-      '/cases/case-12345678',
-      '/cases/case-12345678/search',
-      '/cases/case-12345678/evidence',
-      '/cases/case-12345678/claims',
-      '/cases/case-12345678/compare',
-      '/cases/case-12345678/sources',
-      '/cases/case-12345678/parties',
-      '/cases/case-12345678/map',
-      '/cases/case-12345678/timeline',
-      '/cases/case-12345678/network',
-      '/cases/case-12345678/narratives',
-      '/cases/case-12345678/exceptions',
-      '/cases/case-12345678/report',
-      '/cases/case-12345678/changes',
-      '/cases/case-12345678/run-history',
-      '/cases/case-12345678/pipeline',
-    ]);
+    const destinations: [string, string, string][] = [
+      ['overview', 'Overview', '/cases/case-12345678'],
+      ['search', 'Search', '/cases/case-12345678/search'],
+      ['evidence', 'Evidence', '/cases/case-12345678/evidence'],
+      ['claims', 'Claims', '/cases/case-12345678/claims'],
+      ['compare', 'Compare', '/cases/case-12345678/compare'],
+      ['sources', 'Sources', '/cases/case-12345678/sources'],
+      ['parties', 'Parties', '/cases/case-12345678/parties'],
+      ['map', 'Map', '/cases/case-12345678/map'],
+      ['timeline', 'Timeline', '/cases/case-12345678/timeline'],
+      ['network', 'Network', '/cases/case-12345678/network'],
+      ['narratives', 'Narratives', '/cases/case-12345678/narratives'],
+      ['exceptions', 'Exceptions', '/cases/case-12345678/exceptions'],
+      ['report', 'Report', '/cases/case-12345678/report'],
+      ['changes', 'Changes', '/cases/case-12345678/changes'],
+      ['run-history', 'Run history', '/cases/case-12345678/run-history'],
+      ['pipeline', 'Pipeline', '/cases/case-12345678/pipeline'],
+    ];
+    for (const [view, label, href] of destinations) {
+      const link = nav.querySelector(`[data-view="${view}"]`);
+      expect(link?.getAttribute('href')).toBe(href);
+      expect(link?.textContent).toContain(label);
+    }
+
+    // Only the current destination carries aria-current.
+    const current = Array.from(nav.querySelectorAll('[aria-current="page"]'));
+    expect(current).toHaveLength(1);
+    expect(current[0].getAttribute('data-view')).toBe('overview');
   });
 
   it('marks only the active destination with aria-current and keeps standard link semantics', async () => {
@@ -911,10 +929,11 @@ describe('CaseIntelligenceCenter contextual review write states (F04)', () => {
     expect(screen.getByRole('button', { name: 'Save Annotation' }).hasAttribute('disabled')).toBe(false);
   });
 
-  it('treats a 5xx as an unknown outcome that needs a read plus one explicit confirmation', async () => {
+  it('classifies write outcomes: 5xx and unidentifiable acks are unknown, a known 404 is a rejection', async () => {
+    // Outcome: 5xx review write -> unknown, needs a read plus one explicit confirmation.
     apiMocks.submitCaseReviewAction.mockRejectedValueOnce(new ApiError('gateway timeout', 502));
 
-    renderF04('/cases/case-12345678');
+    const reviewView = renderF04('/cases/case-12345678');
     fireEvent.change(await screen.findByLabelText('Review notes'), {
       target: { value: 'Maybe recorded rationale' },
     });
@@ -937,8 +956,10 @@ describe('CaseIntelligenceCenter contextual review write states (F04)', () => {
     expect(await screen.findByText('Read refreshed — still inconclusive')).toBeDefined();
     expect(screen.getByRole('button', { name: 'Approve' }).hasAttribute('disabled')).toBe(true);
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    expect(apiMocks.submitCaseReviewAction).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Approve' }).hasAttribute('disabled')).toBe(true);
+      expect(apiMocks.submitCaseReviewAction).toHaveBeenCalledTimes(1);
+    });
 
     fireEvent.click(screen.getByRole('button', { name: 'Confirm retry' }));
     await waitFor(() => expect(apiMocks.submitCaseReviewAction).toHaveBeenCalledTimes(2));
@@ -947,12 +968,11 @@ describe('CaseIntelligenceCenter contextual review write states (F04)', () => {
       'approve',
       'Maybe recorded rationale',
     ]);
-  });
+    reviewView.unmount();
 
-  it('does not claim a save when the ack cannot identify the recorded annotation', async () => {
+    // Outcome: an ack that cannot identify the annotation is unknown, not a save.
     apiMocks.createCaseAnnotation.mockResolvedValueOnce({});
-
-    renderF04('/cases/case-12345678');
+    const ambiguousView = renderF04('/cases/case-12345678');
     fireEvent.change(await screen.findByLabelText('Annotation content'), {
       target: { value: 'Unidentifiable ack draft' },
     });
@@ -963,13 +983,13 @@ describe('CaseIntelligenceCenter contextual review write states (F04)', () => {
     expect(screen.getByRole('button', { name: 'Save Annotation' }).hasAttribute('disabled')).toBe(true);
     expect(annotationContentValue()).toBe('Unidentifiable ack draft');
     expect(apiMocks.createCaseAnnotation).toHaveBeenCalledTimes(1);
-  });
+    ambiguousView.unmount();
 
-  it('keeps the known 404 a rejection, not an unknown outcome', async () => {
+    // Outcome: a known 404 is a rejection, not an unknown outcome.
+    apiMocks.createCaseAnnotation.mockClear();
     apiMocks.createCaseAnnotation.mockRejectedValueOnce(
       new ApiError('Case case-12345678 not found', 404)
     );
-
     renderF04('/cases/case-12345678');
     fireEvent.change(await screen.findByLabelText('Annotation content'), {
       target: { value: 'Rejected draft' },
@@ -1092,6 +1112,8 @@ describe('CaseIntelligenceCenter evaluation reader (F04)', () => {
     renderF04('/cases/case-12345678');
 
     expect(await screen.findByText('No saved evaluation')).toBeDefined();
+    expect(screen.queryByText('Pending')).toBeNull();
+    expect(screen.queryByText('Not recorded')).toBeNull();
     expect(apiMocks.getEvaluationForCase).toHaveBeenCalled();
     expect(apiMocks.submitCaseReviewAction).not.toHaveBeenCalled();
     expect(apiMocks.createCaseAnnotation).not.toHaveBeenCalled();
@@ -1433,10 +1455,10 @@ describe('CaseIntelligenceCenter historical deep links (R02)', () => {
     });
   });
 
-  it('keeps the combined Timeline deep link, its snapshot and its explicit escape', async () => {
+  it('keeps the combined Timeline deep link, its snapshot and explicit escapes for Timeline, root and claims', async () => {
     const pinned =
       '/cases/case-12345678/timeline?snapshot=snap-example&citation=cite-example';
-    renderR02(pinned);
+    const timelineView = renderR02(pinned);
 
     expect(await screen.findByText('Unsupported historical view')).toBeDefined();
     await settle();
@@ -1455,9 +1477,9 @@ describe('CaseIntelligenceCenter historical deep links (R02)', () => {
     expect(apiMocks.getTimelineForCase).toHaveBeenCalledTimes(1);
     expect(apiMocks.getCitationDetail).not.toHaveBeenCalled();
     expect(screen.queryByText('Unsupported historical view')).toBeNull();
-  });
+    timelineView.unmount();
 
-  it('applies the same gate to the case root and to claims', async () => {
+    // The same gate applies to the case root, whose escape lands on Overview.
     const root = renderR02('/cases/case-12345678?snapshot=snap-example&citation=cite-example');
     expect(await screen.findByText('Unsupported historical view')).toBeDefined();
     await settle();
@@ -1487,8 +1509,10 @@ describe('CaseIntelligenceCenter historical deep links (R02)', () => {
     expect(apiMocks.getCitationDetail).not.toHaveBeenCalled();
   });
 
-  it('reads pinned evidence detail from the snapshot without loading the gallery', async () => {
-    renderR02('/cases/case-12345678/evidence?snapshot=snap-example&evidence=ev-example');
+  it('reads pinned evidence, the pinned observation and a pinned claim from the snapshot without loading the gallery', async () => {
+    const evidenceView = renderR02(
+      '/cases/case-12345678/evidence?snapshot=snap-example&evidence=ev-example'
+    );
 
     expect(await screen.findByText('Historical evidence view')).toBeDefined();
     await waitFor(() =>
@@ -1502,22 +1526,38 @@ describe('CaseIntelligenceCenter historical deep links (R02)', () => {
     expect(screen.queryByRole('heading', { name: /Evidence Gallery/ })).toBeNull();
     expect(screen.queryByText(/Evidence Gallery/)).toBeNull();
     expect(apiMocks.getCitationDetail).not.toHaveBeenCalled();
-  });
+    evidenceView.unmount();
 
-  it('shows the pinned observation without a selection and offers a current escape', async () => {
-    renderR02('/cases/case-12345678/evidence?snapshot=snap-example');
-
+    // Pinned observation without a selection offers a current escape.
+    apiMocks.getEvidenceDetail.mockClear();
+    apiMocks.getEvidenceForCase.mockClear();
+    const observationView = renderR02('/cases/case-12345678/evidence?snapshot=snap-example');
     expect(await screen.findByText('Historical evidence view')).toBeDefined();
     expect(screen.getByText(/No claim or evidence item is selected/)).toBeDefined();
     await settle();
     expect(apiMocks.getEvidenceForCase).not.toHaveBeenCalled();
     expect(apiMocks.getEvidenceDetail).not.toHaveBeenCalled();
-
     const escape = screen.getByRole('link', { name: 'Open current Evidence' });
     expect(escape.getAttribute('href')).toBe('/cases/case-12345678/evidence');
     fireEvent.click(escape);
     await waitFor(() => expect(apiMocks.getEvidenceForCase).toHaveBeenCalledTimes(1));
     expect(r02Location()).toBe('/cases/case-12345678/evidence');
+    observationView.unmount();
+
+    // A pinned claim resolves through the snapshot-aware claim reader.
+    apiMocks.getEvidenceForCase.mockClear();
+    apiMocks.getClaimDetail.mockClear();
+    renderR02('/cases/case-12345678/evidence?snapshot=snap-example&claim=claim-frozen');
+    expect(await screen.findByText('Historical evidence view')).toBeDefined();
+    await waitFor(() =>
+      expect(apiMocks.getClaimDetail).toHaveBeenCalledWith(
+        'case-12345678',
+        'claim-frozen',
+        'snap-example'
+      )
+    );
+    expect(screen.getAllByText('Frozen claim text').length).toBeGreaterThan(0);
+    expect(apiMocks.getEvidenceForCase).not.toHaveBeenCalled();
   });
 
   it('never falls back to current gallery data when a pinned entity is absent', async () => {
@@ -1535,21 +1575,6 @@ describe('CaseIntelligenceCenter historical deep links (R02)', () => {
       'ev-missing',
       'snap-example'
     );
-    expect(apiMocks.getEvidenceForCase).not.toHaveBeenCalled();
-  });
-
-  it('resolves a pinned claim through the snapshot-aware claim reader', async () => {
-    renderR02('/cases/case-12345678/evidence?snapshot=snap-example&claim=claim-frozen');
-
-    expect(await screen.findByText('Historical evidence view')).toBeDefined();
-    await waitFor(() =>
-      expect(apiMocks.getClaimDetail).toHaveBeenCalledWith(
-        'case-12345678',
-        'claim-frozen',
-        'snap-example'
-      )
-    );
-    expect(screen.getAllByText('Frozen claim text').length).toBeGreaterThan(0);
     expect(apiMocks.getEvidenceForCase).not.toHaveBeenCalled();
   });
 
@@ -1602,19 +1627,45 @@ describe('CaseIntelligenceCenter historical deep links (R02)', () => {
     expect(r02Location()).toBe('/cases/case-12345678/evidence?citation=cite-example');
   });
 
-  it('keeps Changes on a pinned snapshot and drops a stray citation', async () => {
-    renderR02(
-      '/cases/case-12345678/changes?snapshot=snap-example&claim=claim-frozen&citation=cite-example'
-    );
+  it.each([
+    {
+      name: 'keeps Changes on a pinned snapshot and drops a stray citation',
+      entry:
+        '/cases/case-12345678/changes?snapshot=snap-example&claim=claim-frozen&citation=cite-example',
+      expected: '/cases/case-12345678/changes?claim=claim-frozen&snapshot=snap-example',
+      adHoc: false,
+    },
+    {
+      name: 'keeps an incomplete ad-hoc pair in Changes when a citation is attached',
+      entry: '/cases/case-12345678/changes?mode=ad_hoc&baselineSnapshot=snap-a&citation=cite-example',
+      expected: '/cases/case-12345678/changes?mode=ad_hoc&baselineSnapshot=snap-a',
+      adHoc: true,
+    },
+    {
+      name: 'keeps Changes on an explicit baseline/target pair without a mode and drops a stray citation',
+      entry:
+        '/cases/case-12345678/changes?baselineSnapshot=snap-a&targetSnapshot=snap-b&citation=cite-example',
+      expected:
+        '/cases/case-12345678/changes?baselineSnapshot=snap-a&targetSnapshot=snap-b',
+      adHoc: false,
+    },
+    {
+      name: 'keeps Changes on a single explicit selector without a mode so it can be completed',
+      entry: '/cases/case-12345678/changes?baselineSnapshot=snap-a&citation=cite-example',
+      expected: '/cases/case-12345678/changes?baselineSnapshot=snap-a',
+      adHoc: false,
+    },
+  ])('$name', async ({ entry, expected, adHoc }) => {
+    renderR02(entry);
 
     expect(
       await screen.findByRole('heading', { name: 'Changes between observations' })
     ).toBeDefined();
-    await waitFor(() =>
-      expect(r02Location()).toBe(
-        '/cases/case-12345678/changes?claim=claim-frozen&snapshot=snap-example'
-      )
-    );
+    if (adHoc) {
+      const panel = await screen.findByRole('region', { name: /ad-hoc snapshot comparison/i });
+      expect(within(panel).getByText('Two snapshots are required')).toBeDefined();
+    }
+    await waitFor(() => expect(r02Location()).toBe(expected));
     expect(apiMocks.getCitationDetail).not.toHaveBeenCalled();
     expect(apiMocks.getEvidenceForCase).not.toHaveBeenCalled();
     expect(screen.queryByText('Unsupported historical view')).toBeNull();
@@ -1622,68 +1673,33 @@ describe('CaseIntelligenceCenter historical deep links (R02)', () => {
     expect(r02Location()).not.toContain('citation');
   });
 
-  it('keeps an incomplete ad-hoc pair in Changes when a citation is attached', async () => {
-    renderR02(
-      '/cases/case-12345678/changes?mode=ad_hoc&baselineSnapshot=snap-a&citation=cite-example'
-    );
+  it.each([
+    {
+      name: 'still redirects a bare citation-only link on Changes to Evidence once',
+      entry: '/cases/case-12345678/changes?citation=cite-example',
+      expected: '/cases/case-12345678/evidence?citation=cite-example',
+      citationId: 'cite-example',
+    },
+    {
+      name: 'still resolves a legacy citation-only link once, with an encoded ID',
+      entry: '/cases/case-12345678/claims?citation=cite%2Fexample%20x',
+      expected: '/cases/case-12345678/evidence?citation=cite%2Fexample%20x',
+      citationId: 'cite/example x',
+    },
+  ])('$name', async ({ entry, expected, citationId }) => {
+    renderR02(entry);
 
-    const panel = await screen.findByRole('region', { name: /ad-hoc snapshot comparison/i });
-    expect(within(panel).getByText('Two snapshots are required')).toBeDefined();
+    await waitFor(() => expect(r02Location()).toBe(expected));
     await waitFor(() =>
-      expect(r02Location()).toBe(
-        '/cases/case-12345678/changes?mode=ad_hoc&baselineSnapshot=snap-a'
-      )
-    );
-    expect(apiMocks.getCitationDetail).not.toHaveBeenCalled();
-    expect(screen.queryByText('Unsupported historical view')).toBeNull();
-  });
-
-  it('keeps Changes on an explicit baseline/target pair without a mode and drops a stray citation', async () => {
-    renderR02(
-      '/cases/case-12345678/changes?baselineSnapshot=snap-a&targetSnapshot=snap-b&citation=cite-example'
-    );
-
-    // The pair is the operator's own historical context even without `mode=ad_hoc`.
-    expect(
-      await screen.findByRole('heading', { name: 'Changes between observations' })
-    ).toBeDefined();
-    await waitFor(() =>
-      expect(r02Location()).toBe(
-        '/cases/case-12345678/changes?baselineSnapshot=snap-a&targetSnapshot=snap-b'
-      )
-    );
-    expect(apiMocks.getCitationDetail).not.toHaveBeenCalled();
-    expect(apiMocks.getEvidenceForCase).not.toHaveBeenCalled();
-    expect(r02Location()).not.toContain('citation');
-  });
-
-  it('keeps Changes on a single explicit selector without a mode so it can be completed', async () => {
-    renderR02('/cases/case-12345678/changes?baselineSnapshot=snap-a&citation=cite-example');
-
-    expect(
-      await screen.findByRole('heading', { name: 'Changes between observations' })
-    ).toBeDefined();
-    await waitFor(() =>
-      expect(r02Location()).toBe('/cases/case-12345678/changes?baselineSnapshot=snap-a')
-    );
-    expect(apiMocks.getCitationDetail).not.toHaveBeenCalled();
-    expect(apiMocks.getEvidenceForCase).not.toHaveBeenCalled();
-  });
-
-  it('still redirects a bare citation-only link on Changes to Evidence once', async () => {
-    renderR02('/cases/case-12345678/changes?citation=cite-example');
-
-    await waitFor(() =>
-      expect(r02Location()).toBe('/cases/case-12345678/evidence?citation=cite-example')
-    );
-    await waitFor(() =>
-      expect(apiMocks.getCitationDetail).toHaveBeenCalledWith('case-12345678', 'cite-example')
+      expect(apiMocks.getCitationDetail).toHaveBeenCalledWith('case-12345678', citationId)
     );
     expect(apiMocks.getCitationDetail).toHaveBeenCalledTimes(1);
+    // Legacy behaviour: a citation-only link lands on the current Evidence view.
+    expect(apiMocks.getEvidenceDetail).not.toHaveBeenCalled();
   });
 
-  it('shows an invalid-selector state for an empty snapshot instead of live evidence', async () => {
-    renderR02('/cases/case-12345678/evidence?snapshot=&evidence=ev-example');
+  it('shows an invalid-selector state for an empty snapshot and never redirects on an empty citation', async () => {
+    const snapshotView = renderR02('/cases/case-12345678/evidence?snapshot=&evidence=ev-example');
 
     expect(await screen.findByText('Invalid historical selector')).toBeDefined();
     await settle();
@@ -1692,6 +1708,14 @@ describe('CaseIntelligenceCenter historical deep links (R02)', () => {
     expect(screen.getByRole('link', { name: 'Open current Evidence' }).getAttribute('href')).toBe(
       '/cases/case-12345678/evidence?evidence=ev-example'
     );
+    snapshotView.unmount();
+
+    // A blank citation selector is dropped by the allowlist, never encoded into a redirect.
+    renderR02('/cases/case-12345678/claims?citation=');
+    expect(await screen.findByRole('heading', { name: 'Primary Claims Mapping' })).toBeDefined();
+    await settle();
+    await waitFor(() => expect(r02Location()).toBe('/cases/case-12345678/claims'));
+    expect(apiMocks.getCitationDetail).not.toHaveBeenCalled();
   });
 
   it('refuses to choose between conflicting duplicate snapshot selectors', async () => {
@@ -1703,32 +1727,6 @@ describe('CaseIntelligenceCenter historical deep links (R02)', () => {
     expect(alert.textContent ?? '').toContain('snap-b');
     await settle();
     expect(apiMocks.getEvidenceForCase).not.toHaveBeenCalled();
-    expect(apiMocks.getEvidenceDetail).not.toHaveBeenCalled();
-  });
-
-  it('never redirects on an empty citation selector', async () => {
-    renderR02('/cases/case-12345678/claims?citation=');
-
-    expect(await screen.findByRole('heading', { name: 'Primary Claims Mapping' })).toBeDefined();
-    await settle();
-    // A blank selector is dropped by the allowlist, never encoded into a redirect.
-    await waitFor(() => expect(r02Location()).toBe('/cases/case-12345678/claims'));
-    expect(apiMocks.getCitationDetail).not.toHaveBeenCalled();
-  });
-
-  it('still resolves a legacy citation-only link once, with an encoded ID', async () => {
-    renderR02('/cases/case-12345678/claims?citation=cite%2Fexample%20x');
-
-    await waitFor(() =>
-      expect(r02Location()).toBe(
-        '/cases/case-12345678/evidence?citation=cite%2Fexample%20x'
-      )
-    );
-    await waitFor(() =>
-      expect(apiMocks.getCitationDetail).toHaveBeenCalledWith('case-12345678', 'cite/example x')
-    );
-    expect(apiMocks.getCitationDetail).toHaveBeenCalledTimes(1);
-    // Legacy behaviour: a citation-only link lands on the current Evidence view.
     expect(apiMocks.getEvidenceDetail).not.toHaveBeenCalled();
   });
 });

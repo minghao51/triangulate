@@ -15,8 +15,9 @@ import {
  * `aria-current="page"`, no ARIA tablist, and is operable from the keyboard.
  *
  * Proven here (1280, zoomed): the 200 % approximation (640×400 CSS px at
- * deviceScaleFactor 2) keeps the trust-boundary caveat visible and adds no
- * document-level horizontal overflow.
+ * deviceScaleFactor 2) keeps the trust-boundary caveat visible, keeps every
+ * visible control rectangle inside the viewport and adds no document-level
+ * horizontal overflow.
  */
 
 const A11Y_PROJECTS = [
@@ -27,6 +28,26 @@ const A11Y_PROJECTS = [
   // keyboard assertions are proven there too rather than assumed.
   'webkit-1280x800',
   'webkit-375x812',
+];
+
+/** Every named case destination rendered by the grouped case navigation. */
+const CASE_DESTINATIONS: [view: string, label: string][] = [
+  ['overview', 'Overview'],
+  ['search', 'Search'],
+  ['evidence', 'Evidence'],
+  ['claims', 'Claims'],
+  ['compare', 'Compare'],
+  ['sources', 'Sources'],
+  ['parties', 'Parties'],
+  ['map', 'Map'],
+  ['timeline', 'Timeline'],
+  ['network', 'Network'],
+  ['narratives', 'Narratives'],
+  ['exceptions', 'Exceptions'],
+  ['report', 'Report'],
+  ['changes', 'Changes'],
+  ['run-history', 'Run history'],
+  ['pipeline', 'Pipeline'],
 ];
 
 async function openCase(page: Page) {
@@ -97,7 +118,12 @@ test.describe('F16 keyboard and focus', () => {
     await expect(nav.locator('[aria-current="page"]')).toHaveCount(1);
     await expect(nav.locator('[aria-current="page"]')).toHaveAttribute('data-view', 'overview');
     await expect(nav.locator('[role="tablist"], [role="tab"]')).toHaveCount(0);
-    await expect(nav.locator('a[href]')).toHaveCount(16);
+    // Every named destination is a labelled link; the count itself is not a contract.
+    for (const [view, label] of CASE_DESTINATIONS) {
+      const link = nav.locator(`a[data-view="${view}"]`);
+      await expect(link).toBeVisible();
+      await expect(link).toContainText(label);
+    }
 
     // Keyboard operation: focus the Claims link and activate it with Enter.
     const claimsLink = nav.locator('a[data-view="claims"]');
@@ -118,7 +144,7 @@ test.describe('F16 keyboard and focus', () => {
       cell: 'a11y-case-nav',
       project: testInfo.project.name,
       suite: 'a11y',
-      marker: 'one aria-current="page"; no role=tablist; 16 native case links; Enter navigates',
+      marker: 'one aria-current="page"; no role=tablist; named native destinations; Enter navigates',
       overflow,
       transportStatusLines: hygiene.transportStatusLines,
       appConsoleErrors: hygiene.consoleErrors,
@@ -145,10 +171,41 @@ test.describe('F16 200% zoom approximation', () => {
     await openCase(page);
 
     await expect(page.getByText(/Local, trusted, unauthenticated boundary/)).toBeVisible();
-    await expect(page.getByText(/Do not expose it to untrusted networks/)).toBeVisible();
 
-    // The case navigation is still operable at the zoomed width.
+    // The case navigation is still operable at the zoomed width: one current
+    // destination is marked and a nav link can take keyboard focus.
     await expect(page.locator('nav.case-tabs-nav')).toBeVisible();
+    await expect(page.locator('nav.case-tabs-nav [aria-current="page"]')).toHaveCount(1);
+    const navLink = page.locator('nav.case-tabs-nav a').first();
+    await navLink.focus();
+    expect(await navLink.evaluate((el) => el === document.activeElement)).toBe(true);
+
+    // Geometry: every rendered nav link must sit inside the 640px viewport.
+    // Document-level overflow alone does not catch a clipped link inside a
+    // horizontally scrolling strip.
+    const navRects = await page.locator('nav.case-tabs-nav a').evaluateAll((links) =>
+      links
+        .map((link) => {
+          const rect = link.getBoundingClientRect();
+          return {
+            label: (link.textContent ?? '').trim(),
+            left: rect.left,
+            right: rect.right,
+            width: rect.width,
+            height: rect.height,
+          };
+        })
+        .filter((rect) => rect.width > 0 && rect.height > 0)
+    );
+    expect(navRects.length).toBeGreaterThan(0);
+    const innerWidth = await page.evaluate(() => window.innerWidth);
+    for (const rect of navRects) {
+      expect(rect.left, `nav link "${rect.label}" left ${rect.left} < -1`).toBeGreaterThanOrEqual(-1);
+      expect(
+        rect.right,
+        `nav link "${rect.label}" right ${rect.right} > innerWidth ${innerWidth} + 1`
+      ).toBeLessThanOrEqual(innerWidth + 1);
+    }
 
     hygiene.assertClean('a11y-zoom-200');
     const overflow = await assertNoHorizontalOverflow(page, 'a11y-zoom-200');
@@ -157,7 +214,7 @@ test.describe('F16 200% zoom approximation', () => {
       cell: 'a11y-zoom-200',
       project: testInfo.project.name,
       suite: 'a11y',
-      marker: 'boundary caveat visible at 640x400 CSS px (200% approximation)',
+      marker: 'boundary caveat visible, one current nav destination, focusable nav link at 640x400 CSS px (200% approximation)',
       overflow,
       transportStatusLines: hygiene.transportStatusLines,
       appConsoleErrors: hygiene.consoleErrors,

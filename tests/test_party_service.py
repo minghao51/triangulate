@@ -1,7 +1,7 @@
 """Tests for Party service."""
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from src.storage.models import Base, Party
 from src.storage.party_service import PartyService
@@ -12,6 +12,17 @@ def db_session():
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
     Session = sessionmaker(bind=engine)
+    session = Session()
+    yield session
+    session.close()
+
+
+@pytest.fixture
+def production_session():
+    """Mirror ``Database.SessionLocal`` (autoflush=False) used by the app."""
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     session = Session()
     yield session
     session.close()
@@ -44,8 +55,16 @@ def test_create_parties_from_llm_output(db_session):
     assert parties[1].canonical_name == "Iran"
 
 
-def test_normalize_entity_finds_party_by_canonical_name(db_session):
-    """Service finds party when entity matches canonical name."""
+@pytest.mark.parametrize(
+    ("entity", "expected_id"),
+    [
+        ("United States", "party-1"),
+        ("US", "party-1"),
+        ("UnknownCountry", None),
+    ],
+)
+def test_normalize_entity(db_session, entity, expected_id):
+    """Service resolves canonical names and aliases and returns None when unknown."""
     service = PartyService(db_session)
 
     party = Party(
@@ -57,33 +76,12 @@ def test_normalize_entity_finds_party_by_canonical_name(db_session):
     db_session.add(party)
     db_session.commit()
 
-    result = service.normalize_entity("United States", "event-1")
-    assert result.id == "party-1"
-
-
-def test_normalize_entity_finds_party_by_alias(db_session):
-    """Service finds party when entity matches an alias."""
-    service = PartyService(db_session)
-
-    party = Party(
-        id="party-1",
-        canonical_name="United States",
-        aliases=["US", "America"],
-        event_id="event-1",
-    )
-    db_session.add(party)
-    db_session.commit()
-
-    result = service.normalize_entity("US", "event-1")
-    assert result.id == "party-1"
-
-
-def test_normalize_entity_returns_none_for_unknown(db_session):
-    """Service returns None when entity not found."""
-    service = PartyService(db_session)
-
-    result = service.normalize_entity("UnknownCountry", "event-1")
-    assert result is None
+    result = service.normalize_entity(entity, "event-1")
+    if expected_id is None:
+        assert result is None
+    else:
+        assert result is not None
+        assert result.id == expected_id
 
 
 def test_get_party_mapping(db_session):
@@ -145,8 +143,64 @@ def test_create_parties_reuses_global_party(db_session):
     assert parties[0].aliases == ["US", "America", "United States"]
 
 
-def test_normalize_entity_falls_back_to_global_party(db_session):
-    """Lookup should still work when the canonical party is no longer scoped to the event."""
+def test_create_parties_dedupes_duplicate_canonical_name_in_one_batch(
+    production_session,
+):
+    """One batch naming the same party twice must merge, not collide on commit."""
+    service = PartyService(production_session)
+
+    created = service.create_parties(
+        "event-1",
+        {
+            "parties": [
+                {
+                    "canonical_name": "United States",
+                    "aliases": ["US"],
+                    "reasoning": "First mention",
+                },
+                {
+                    "canonical_name": "United States",
+                    "aliases": ["America"],
+                    "reasoning": "Second mention",
+                },
+            ]
+        },
+    )
+
+    stored = list(
+        production_session.execute(
+            select(Party).where(Party.canonical_name == "United States")
+        ).scalars()
+    )
+    assert len(stored) == 1
+    assert {"US", "America"} <= set(stored[0].aliases)
+    assert created
+    assert all(party.id == stored[0].id for party in created)
+    mapping = service.get_party_mapping("event-1")
+    assert mapping["United States"] == stored[0].id
+    assert mapping["US"] == stored[0].id
+    assert mapping["America"] == stored[0].id
+
+
+def test_create_parties_allows_entry_without_aliases(db_session):
+    """An LLM party entry with no aliases list is still a party, not a crash."""
+    service = PartyService(db_session)
+
+    created = service.create_parties(
+        "event-1",
+        {"parties": [{"canonical_name": "Iran", "reasoning": "No alias list"}]},
+    )
+
+    assert len(created) == 1
+    assert created[0].canonical_name == "Iran"
+    assert isinstance(created[0].aliases, list)
+    resolved = service.normalize_entity("Iran", "event-1")
+    assert resolved is not None
+    assert resolved.id == created[0].id
+
+
+def test_global_party_fallback_for_other_event(db_session):
+    """Lookup and mapping fall back to global parties when no parties are event-scoped."""
     service = PartyService(db_session)
 
     party = Party(
@@ -162,21 +216,6 @@ def test_normalize_entity_falls_back_to_global_party(db_session):
     assert result is not None
     assert result.id == "party-1"
 
-
-def test_get_party_mapping_falls_back_to_global_parties(db_session):
-    """Mapping should still be available when no parties remain directly attached to the event."""
-    service = PartyService(db_session)
-
-    party = Party(
-        id="party-1",
-        canonical_name="United States",
-        aliases=["US", "America"],
-        event_id="event-2",
-    )
-    db_session.add(party)
-    db_session.commit()
-
     mapping = service.get_party_mapping("event-1")
-
     assert mapping["United States"] == "party-1"
     assert mapping["US"] == "party-1"

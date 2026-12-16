@@ -9,7 +9,6 @@ so no model/provider/feed call is made.
 from __future__ import annotations
 
 import json
-import logging
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -416,6 +415,36 @@ def test_intentional_pause_is_not_a_failure(monkeypatch, tmp_path):
     assert payload["topics"][0]["runStatus"] == "paused"
 
 
+def test_paused_and_failed_topics_classify_as_failed_and_exit_one(
+    monkeypatch, tmp_path
+):
+    """A cycle with both paused and failed topics must report failed, not paused."""
+    service = make_cycle_service(tmp_path, fail_query="Failed topic")
+    install_cli(monkeypatch, tmp_path, service)
+    write_topics(
+        tmp_path,
+        [topic("Paused topic", mode="blocked"), topic("Failed topic")],
+    )
+
+    result = RUNNER.invoke(app, ["run-pipeline", "--json"])
+
+    assert result.exit_code == 1
+    payload = json_payload(result)
+    assert payload["outcome"] == "failed"
+    assert payload["exitCode"] == 1
+    assert payload["counts"] == {
+        "topics": 2,
+        "succeeded": 0,
+        "paused": 1,
+        "failed": 1,
+        "interrupted": 0,
+    }
+    assert [entry["outcome"] for entry in payload["topics"]] == [
+        "paused",
+        "failed",
+    ]
+
+
 def test_empty_configuration_is_an_explicit_no_op(monkeypatch, tmp_path):
     service = make_cycle_service(tmp_path)
     install_cli(monkeypatch, tmp_path, service)
@@ -584,7 +613,9 @@ def test_human_diagnostic_keeps_config_section_names(monkeypatch, tmp_path):
     result = RUNNER.invoke(app, ["run-pipeline"])
 
     assert result.exit_code == 2
-    assert "Runtime configuration [database] must be a table" in result.stdout
+    # The section token must survive Rich markup rather than being parsed as a tag.
+    assert "[database]" in result.stdout
+    assert "Runtime configuration" in result.stdout
 
 
 def test_persisted_interruption_stops_the_cycle(monkeypatch, tmp_path):
@@ -613,6 +644,54 @@ def test_persisted_interruption_stops_the_cycle(monkeypatch, tmp_path):
     assert len(runs) == 1
     assert runs[0]["status"] == InvestigationRunStatus.INTERRUPTED
     assert runs[0]["query"] == "Topic A"
+
+
+def test_still_running_grouped_run_is_interrupted_and_stops_cycle(
+    monkeypatch, tmp_path
+):
+    """A grouped run left RUNNING is an interruption and stops later topics."""
+    service = make_cycle_service(tmp_path)
+    real_run_case = service.run_case
+
+    async def leaves_run_running(**kwargs):
+        case = await real_run_case(**kwargs)
+        session = get_database().get_session_sync()
+        try:
+            run = session.get(InvestigationRun, kwargs["investigation_run_id"])
+            assert run is not None
+            run.status = InvestigationRunStatus.RUNNING
+            run.completed_at = None
+            session.commit()
+        finally:
+            session.close()
+        return case
+
+    monkeypatch.setattr(service, "run_case", leaves_run_running)
+    install_cli(monkeypatch, tmp_path, service)
+    write_topics(tmp_path, [topic("Topic A"), topic("Topic B")])
+
+    result = RUNNER.invoke(app, ["run-pipeline", "--json"])
+
+    assert result.exit_code == 1
+    payload = json_payload(result)
+    assert payload["outcome"] == "interrupted"
+    assert payload["counts"] == {
+        "topics": 1,
+        "succeeded": 0,
+        "paused": 0,
+        "failed": 0,
+        "interrupted": 1,
+    }
+    assert payload["requestedTopics"] == 2
+    entry = payload["topics"][0]
+    assert entry["outcome"] == "interrupted"
+    assert entry["runStatus"] == "running"
+    assert entry["runId"] is not None
+    assert "still running" in entry["error"]
+    # Later topics were not started.
+    runs = all_runs(tmp_path)
+    assert [run["query"] for run in runs] == ["Topic A"]
+    assert runs[0]["status"] == InvestigationRunStatus.RUNNING
 
 
 def test_writer_conflict_is_an_interruption(monkeypatch, tmp_path):
@@ -689,7 +768,7 @@ def test_legacy_cycle_wrapper_keeps_its_list_shape(monkeypatch, tmp_path):
 
 
 def test_monitor_cycle_failure_is_logged_and_the_loop_reaches_second_cycle(
-    monkeypatch, tmp_path, caplog
+    monkeypatch, tmp_path
 ):
     import time as time_module
 
@@ -711,47 +790,45 @@ def test_monitor_cycle_failure_is_logged_and_the_loop_reaches_second_cycle(
 
     monkeypatch.setattr(time_module, "sleep", fake_sleep)
 
-    with caplog.at_level(logging.WARNING, logger="src.cases.service"):
-        result = RUNNER.invoke(app, ["monitor", "--start", "-t", str(topics_path)])
+    result = RUNNER.invoke(app, ["monitor", "--start", "-t", str(topics_path)])
 
     assert result.exit_code == 0
     assert len(sleeps) == 2, "the loop reached a second cycle after a topic failure"
     assert "Monitor stopped" in result.stdout
     assert "1 failed" in result.stdout
-    assert "Topic B" in caplog.text
     # Cycle 2 re-ran the healthy topic; the failing topic never created a row.
     runs = all_runs(tmp_path)
     assert [run["query"] for run in runs] == ["Topic A", "Topic A"]
     assert [run["sequence"] for run in runs] == [1, 2]
 
 
-def test_monitor_invalid_configuration_exits_two(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "case",
+    ["missing_topics_config", "malformed_runtime_config"],
+)
+def test_monitor_preflight_exits_two(monkeypatch, tmp_path, case):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(cases_mod, "build_case_service", lambda *a, **k: None)
-
-    result = RUNNER.invoke(app, ["monitor", "--start", "-t", str(tmp_path / "nope.yaml")])
-
-    assert result.exit_code == 2
-    assert "Config file not found" in result.stdout
-
-
-def test_monitor_malformed_runtime_config_exits_two(monkeypatch, tmp_path):
-    monkeypatch.chdir(tmp_path)
-    write_runtime_config(tmp_path, "[ai\nmodel = 'x'\n")
-    topics_path = tmp_path / "topics.yaml"
-    topics_path.write_text(
-        yaml.safe_dump({"topics": [topic("Topic A")]}), encoding="utf-8"
-    )
 
     def forbidden(*_args, **_kwargs):
         raise AssertionError("storage must not be initialized for bad configuration")
 
     monkeypatch.setattr(cases_mod, "build_case_service", forbidden)
 
+    if case == "missing_topics_config":
+        topics_path = tmp_path / "nope.yaml"
+        expected_message = "Config file not found"
+    else:
+        write_runtime_config(tmp_path, "[ai\nmodel = 'x'\n")
+        topics_path = tmp_path / "topics.yaml"
+        topics_path.write_text(
+            yaml.safe_dump({"topics": [topic("Topic A")]}), encoding="utf-8"
+        )
+        expected_message = "Runtime configuration is unusable"
+
     result = RUNNER.invoke(app, ["monitor", "--start", "-t", str(topics_path)])
 
     assert result.exit_code == 2
-    assert "Runtime configuration is unusable" in result.stdout
+    assert expected_message in result.stdout
     assert database_files(tmp_path) == []
 
 

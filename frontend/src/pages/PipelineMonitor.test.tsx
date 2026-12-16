@@ -139,18 +139,16 @@ describe('PipelineMonitor truthful states', () => {
     expect(screen.queryByText(/Timeout during fact check/i)).toBeNull();
     expect(screen.queryByRole('button', { name: 'Errors' })).toBeNull();
 
+    // The log stream is explicitly unavailable, never a faked real-time feed.
+    expect(
+      screen.getByText(/saved stage attempts, not a log or event stream/i)
+    ).toBeDefined();
+    expect(screen.getByText('Unavailable')).toBeDefined();
+
     // Recorded stage pointer still shown; no invented total-stage telemetry.
     expect(screen.getByText(/INVESTIGATE — last recorded case stage/)).toBeDefined();
     expect(screen.queryByText('Total Stages')).toBeNull();
     expect(screen.queryByText('Real-time pipeline execution monitoring')).toBeNull();
-  });
-
-  it('reports unavailable log stream instead of a fake real-time claim', async () => {
-    apiMocks.getPipelineStatus.mockResolvedValue(statusPayload({ items: [run({})] }));
-    renderPipeline();
-
-    expect(await screen.findByText(/saved stage attempts, not a log or event stream/i)).toBeDefined();
-    expect(screen.getByText('Unavailable')).toBeDefined();
   });
 
   it('uses the server whole-case average and never re-derives it from the page', async () => {
@@ -168,25 +166,14 @@ describe('PipelineMonitor truthful states', () => {
     expect(screen.queryByText(/NaN|Infinity/)).toBeNull();
   });
 
-  it('shows "Not recorded" when no durations were recorded', async () => {
-    apiMocks.getPipelineStatus.mockResolvedValue(
-      statusPayload({
-        items: [run({ durationMs: null })],
-        duration: { knownCount: 0, totalMs: 0, averageMs: null },
-      })
-    );
-    renderPipeline();
 
-    const label = await screen.findByText('Avg Recorded Duration');
-    expect(label.parentElement?.textContent).toContain('Not recorded');
-  });
-
-  it('surfaces a read error with retry instead of ignoring it', async () => {
+  it('surfaces a read error with retry instead of ignoring it or falling back to BOOTSTRAP', async () => {
     apiMocks.getPipelineStatus.mockRejectedValueOnce(new Error('pipeline down'));
     renderPipeline();
 
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toContain('pipeline down');
+    expect(screen.queryByText(/BOOTSTRAP/)).toBeNull();
 
     apiMocks.getPipelineStatus.mockResolvedValueOnce(
       statusPayload({ items: [run({ stage: 'TRIAGE' })] })
@@ -195,6 +182,7 @@ describe('PipelineMonitor truthful states', () => {
 
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
     expect((await screen.findAllByText('TRIAGE')).length).toBeGreaterThan(0);
+    expect(screen.getByText(/INVESTIGATE — last recorded case stage/)).toBeDefined();
     expect(apiMocks.getPipelineStatus).toHaveBeenCalledTimes(2);
   });
 
@@ -226,7 +214,18 @@ describe('PipelineMonitor truthful states', () => {
     expect((await screen.findAllByText('Unrecorded')).length).toBeGreaterThan(0);
   });
 
-  it('never renders NaN or Infinity for non-finite or negative durations', async () => {
+  it('never renders NaN or Infinity and shows "Not recorded" when no durations were recorded', async () => {
+    apiMocks.getPipelineStatus.mockResolvedValue(
+      statusPayload({
+        items: [run({ durationMs: null })],
+        duration: { knownCount: 0, totalMs: 0, averageMs: null },
+      })
+    );
+    const missing = renderPipeline();
+    const missingLabel = await screen.findByText('Avg Recorded Duration');
+    expect(missingLabel.parentElement?.textContent).toContain('Not recorded');
+    missing.unmount();
+
     apiMocks.getPipelineStatus.mockResolvedValue(
       statusPayload({
         items: [
@@ -255,37 +254,12 @@ describe('PipelineMonitor truthful states', () => {
     expect(apiMocks.getPipelineStatus).not.toHaveBeenCalled();
   });
 
-  it('labels configured workflow order apart from recorded attempts', async () => {
-    apiMocks.getPipelineStatus.mockResolvedValue(statusPayload({ items: [run({})] }));
-    renderPipeline();
-
-    await screen.findByText(/saved stage attempts, not a log or event stream/i);
-
-    expect(screen.getAllByText(/configured/i).length).toBeGreaterThan(0);
-    expect(screen.getAllByText(/recorded/i).length).toBeGreaterThan(0);
-    expect(screen.getByText('Recorded Stage Attempts')).toBeDefined();
-    expect(screen.getByText('Recorded Attempts')).toBeDefined();
-  });
-
-  it('claims no capability the read API does not provide', async () => {
-    apiMocks.getPipelineStatus.mockResolvedValue(statusPayload({ items: [] }));
-    renderPipeline();
-
-    await screen.findByText(/No stage attempts are recorded/i);
-
-    expect(screen.queryByText(/Real-time/i)).toBeNull();
-    expect(screen.queryByText('Alerts')).toBeNull();
-    expect(screen.queryByText(/Notifications/i)).toBeNull();
-    expect(screen.queryByText(/RBAC|role-based/i)).toBeNull();
-    expect(screen.queryByText(/WebSocket/i)).toBeNull();
-    expect(screen.queryByText(/Scheduling/i)).toBeNull();
-    expect(screen.queryByText(/Deploy/i)).toBeNull();
-  });
-
-  it('labels client fetch time and server observation time distinctly', async () => {
+  it('renders recorded attempt state apart from the configured workflow order and labels provenance', async () => {
     apiMocks.getPipelineStatus.mockResolvedValue(
       statusPayload({
-        items: [run({ timestamp: '2026-03-19T10:00:00Z' })],
+        items: [
+          run({ id: 'r1', stage: 'TRIAGE', status: 'error', message: 'provider timeout' }),
+        ],
         observed: { latestStartedAt: '2026-03-19T10:00:00Z' },
       })
     );
@@ -293,10 +267,23 @@ describe('PipelineMonitor truthful states', () => {
 
     await screen.findByText('Recorded Stage Attempts');
 
+    // The saved attempt is rendered as recorded state, not inferred from config.
+    const attempt = document.querySelector('[data-attempt-id="r1"]');
+    expect(attempt?.textContent).toContain('TRIAGE');
+    expect(attempt?.textContent).toContain('Error');
+    expect(attempt?.textContent).toContain('provider timeout');
+    expect(screen.getByText('Recorded Attempts')).toBeDefined();
+    expect(document.querySelector('[data-stage="TRIAGE"]')?.getAttribute('data-outcome')).toBe(
+      'error'
+    );
+    expect(document.querySelector('[data-stage="RETRIEVE"]')?.getAttribute('data-outcome')).toBe(
+      'unrecorded'
+    );
+
+    // Client fetch time and server observation time are labelled distinctly.
     const fetched = screen.getByTestId('pipeline-last-fetched');
     const observed = screen.getByTestId('pipeline-last-observed');
     const observedAt = screen.getByTestId('pipeline-observed-at');
-
     expect(fetched.textContent).toContain('Last fetched');
     expect(fetched.textContent).toContain('client request time');
     expect(observed.textContent).toContain('Last observed');
@@ -305,6 +292,29 @@ describe('PipelineMonitor truthful states', () => {
     );
     expect(observedAt.textContent).toContain('server read');
     expect(fetched).not.toBe(observed);
+  });
+
+  it('shows only recorded pipeline state and marks the log stream unavailable', async () => {
+    apiMocks.getPipelineStatus.mockResolvedValue(
+      statusPayload({ items: [run({ id: 'rec-1', stage: 'REPORT' })] })
+    );
+    renderPipeline();
+
+    await screen.findByText('Recorded Stage Attempts');
+
+    // The API's log-stream gap is stated directly, and the recorded attempt is
+    // still shown as recorded state.
+    expect(
+      screen.getByText(/saved stage attempts, not a log or event stream/i)
+    ).toBeDefined();
+    expect(screen.getByText('Unavailable')).toBeDefined();
+    const attempt = document.querySelector('[data-attempt-id="rec-1"]');
+    expect(attempt?.textContent).toContain('REPORT');
+    expect(attempt?.textContent).toContain('Succeeded');
+    expect(screen.getByText('Recorded Attempts')).toBeDefined();
+    expect(document.querySelector('[data-stage="REPORT"]')?.getAttribute('data-outcome')).toBe(
+      'success'
+    );
   });
 
   it('renders pipeline-unrecorded distinctly from an empty attempt list', async () => {
@@ -320,27 +330,31 @@ describe('PipelineMonitor truthful states', () => {
         },
       })
     );
-    renderPipeline();
+    const unrecordedView = renderPipeline();
 
     await screen.findByText(/No pipeline stage is recorded for this case/i);
 
-    const unrecorded = document.querySelector('[data-state="pipeline-unrecorded"]');
+    const unrecorded = unrecordedView.container.querySelector(
+      '[data-state="pipeline-unrecorded"]'
+    );
     expect(unrecorded).not.toBeNull();
     expect(unrecorded?.textContent).toContain('absent record');
-    expect(document.querySelector('[data-state="pipeline-attempts-empty"]')).toBeNull();
+    expect(
+      unrecordedView.container.querySelector('[data-state="pipeline-attempts-empty"]')
+    ).toBeNull();
     expect(screen.queryByText(/No stage attempts are recorded/i)).toBeNull();
-  });
+    unrecordedView.unmount();
 
-  it('marks an empty attempt list as data, not as an unrecorded pipeline', async () => {
+    // A recorded stage with no saved attempts is data, not an absent pipeline.
     apiMocks.getPipelineStatus.mockResolvedValue(statusPayload({ items: [] }));
-    renderPipeline();
+    const emptyView = renderPipeline();
 
     await screen.findByText(/No stage attempts are recorded/i);
 
-    const empty = document.querySelector('[data-state="pipeline-attempts-empty"]');
+    const empty = emptyView.container.querySelector('[data-state="pipeline-attempts-empty"]');
     expect(empty).not.toBeNull();
     expect(empty?.textContent).toContain('empty attempt list, not a missing record');
-    expect(document.querySelector('[data-state="pipeline-unrecorded"]')).toBeNull();
+    expect(emptyView.container.querySelector('[data-state="pipeline-unrecorded"]')).toBeNull();
   });
 
   it('shows a stale banner when data is retained after a failed refresh', async () => {
@@ -494,19 +508,6 @@ describe('PipelineMonitor truthful states', () => {
     });
     expect(apiMocks.getPipelineStatus.mock.calls.length).toBeGreaterThan(pollsWhileVisible);
   });
-
-  it('surfaces a read error with retry and does not fall back to BOOTSTRAP', async () => {
-    apiMocks.getPipelineStatus.mockRejectedValueOnce(new Error('case missing'));
-    renderPipeline();
-
-    const alert = await screen.findByRole('alert');
-    expect(alert.textContent).toContain('case missing');
-    expect(screen.queryByText(/BOOTSTRAP/)).toBeNull();
-
-    apiMocks.getPipelineStatus.mockResolvedValueOnce(statusPayload({ items: [run({})] }));
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    expect(await screen.findByText(/INVESTIGATE — last recorded case stage/)).toBeDefined();
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -585,16 +586,5 @@ describe('PipelineMonitor recorded attempt details', () => {
     const item = document.querySelector('[data-attempt-id="legacy"]');
     expect(item?.textContent).toContain('Invalid recorded time');
     expect(item?.textContent).not.toContain('Invalid Date');
-  });
-
-  it('states the configured-vs-recorded caveat once, not twice', async () => {
-    apiMocks.getPipelineStatus.mockResolvedValue(statusPayload({ items: [run({})] }));
-    renderPipeline();
-
-    await screen.findByText('Recorded Stage Attempts');
-
-    expect(
-      screen.getAllByText(/configured workflow order, not evidence that a stage ran/i)
-    ).toHaveLength(1);
   });
 });

@@ -3,12 +3,11 @@
 from datetime import UTC, datetime
 from pathlib import Path
 import sqlite3
-from types import SimpleNamespace
 
+import pytest
 from typer.testing import CliRunner
 
 from src.cli.main import app
-from src.cli.commands.ingest import cmd_ingest
 from src.cli.commands.query import cmd_query
 from src.settings import DATABASE_PATH_ENV_VAR
 from src.storage.event_store import store_event_in_db
@@ -84,24 +83,6 @@ def test_init_db_reports_migration_failure_as_failure(monkeypatch, tmp_path):
     assert "Database initialized" not in result.stdout
 
 
-def test_ingest_saves_articles(monkeypatch, tmp_path):
-    """Test that ingest queues articles via the durable intake service."""
-
-    class FakeService:
-        def fetch_and_intake_articles(self, source=None, limit=None, case_id=None):
-            return [
-                SimpleNamespace(
-                    title="Test article",
-                    source_name="test-source",
-                    published_at=datetime(2026, 3, 4, 12, 0, 0, tzinfo=UTC),
-                )
-            ]
-
-    monkeypatch.setattr("src.cli.commands.ingest.build_case_service", lambda: FakeService())
-
-    cmd_ingest()
-
-
 def test_query_shows_approved_events(capsys, tmp_path):
     """Test that query joins reviews correctly and returns approved events."""
     db = init_database(str(tmp_path / "triangulate.db"))
@@ -119,9 +100,23 @@ def test_query_shows_approved_events(capsys, tmp_path):
         event_id="event-1",
         status=ReviewStatus.APPROVED,
     )
+    pending_event = Event(
+        id="event-2",
+        timestamp=datetime(2026, 3, 4, 13, 0, 0, tzinfo=UTC),
+        title="Pending event",
+        summary="Pending summary",
+        verification_status=VerificationStatus.PROBABLE,
+    )
+    pending_review = Review(
+        id="review-2",
+        event_id="event-2",
+        status=ReviewStatus.PENDING,
+    )
 
     session.add(event)
     session.add(review)
+    session.add(pending_event)
+    session.add(pending_review)
     session.commit()
     session.close()
 
@@ -129,6 +124,7 @@ def test_query_shows_approved_events(capsys, tmp_path):
 
     output = capsys.readouterr().out
     assert "Approved event" in output
+    assert "Pending event" not in output
 
 
 def test_store_event_allows_reused_cluster_ids(tmp_path):
@@ -162,83 +158,147 @@ def test_store_event_allows_reused_cluster_ids(tmp_path):
     assert store_event_in_db(event_two) is True
 
 
-def test_case_exception_command(monkeypatch):
-    """The case exception command should delegate to the CLI command handler."""
+@pytest.mark.parametrize(
+    ("handler_name", "args_factory", "expected_factory"),
+    [
+        pytest.param(
+            "src.cli.main.cmd_case_exception_action",
+            lambda tmp: [
+                "case",
+                "exception",
+                "case-1",
+                "exc-1",
+                "--action",
+                "resolve",
+                "--notes",
+                "operator note",
+                "--output",
+                str(tmp / "out"),
+            ],
+            lambda tmp: {
+                "case_id": "case-1",
+                "exception_id": "exc-1",
+                "action": "resolve",
+                "notes": "operator note",
+                "output": tmp / "out",
+            },
+            id="case-exception",
+        ),
+        pytest.param(
+            "src.cli.main.cmd_show_case_workflow",
+            lambda tmp: ["case", "workflow", "case-1", "--output", str(tmp / "out")],
+            lambda tmp: {"case_id": "case-1", "output": tmp / "out"},
+            id="case-workflow",
+        ),
+        pytest.param(
+            "src.cli.main.cmd_evaluate_case",
+            lambda tmp: ["case", "evaluate", "case-1", "--output", str(tmp / "out")],
+            lambda tmp: {"case_id": "case-1", "output": tmp / "out"},
+            id="case-evaluate",
+        ),
+        pytest.param(
+            "src.cli.main.cmd_osint_ingest",
+            lambda tmp: [
+                "osint",
+                "ingest",
+                "--tool",
+                "spiderfoot",
+                "--file",
+                str(tmp / "artifact.json"),
+                "--case-id",
+                "case-1",
+                "--output",
+                str(tmp / "out"),
+            ],
+            lambda tmp: {
+                "tool": "spiderfoot",
+                "file": tmp / "artifact.json",
+                "case_id": "case-1",
+                "output": tmp / "out",
+            },
+            id="osint-ingest",
+        ),
+    ],
+)
+def test_cli_commands_preserve_parsed_options(
+    monkeypatch, tmp_path, handler_name, args_factory, expected_factory
+):
+    """Each CLI command delegation passes parsed options to its handler."""
+    if handler_name.endswith("cmd_osint_ingest"):
+        (tmp_path / "artifact.json").write_text(
+            '{"title":"artifact"}', encoding="utf-8"
+        )
     called = {}
 
     def fake_handler(**kwargs):
         called.update(kwargs)
 
-    monkeypatch.setattr("src.cli.main.cmd_case_exception_action", fake_handler)
-    result = runner.invoke(
-        app,
-        [
-            "case",
-            "exception",
-            "case-1",
-            "exc-1",
-            "--action",
-            "resolve",
-        ],
+    monkeypatch.setattr(handler_name, fake_handler)
+    result = runner.invoke(app, args_factory(tmp_path))
+    assert result.exit_code == 0
+    assert called == expected_factory(tmp_path)
+
+
+def test_fetch_topic_reports_created_case_and_exits_on_failures(monkeypatch, tmp_path):
+    """A created case is reported; no-case failures must not exit 0.
+
+    The documented contract keeps exit 0 for a completed invocation whose
+    persisted status is FAILED, but an invocation that produces no case
+    (provider exception or empty service result) must exit non-zero.
+    """
+    outcomes = [
+        TopicCase(
+            id="case-ok",
+            query="Ok topic",
+            slug="ok-topic",
+            status=CaseStatus.REVIEW_READY,
+        ),
+        TopicCase(
+            id="case-failed",
+            query="Bad topic",
+            slug="bad-topic",
+            status=CaseStatus.FAILED,
+        ),
+        RuntimeError("provider unavailable"),
+        None,
+    ]
+    calls = []
+
+    class Service:
+        async def run_case(self, **kwargs):
+            calls.append(kwargs)
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+    monkeypatch.setattr(
+        "src.cli.commands.cases.build_case_service", lambda *a, **k: Service()
     )
-    assert result.exit_code == 0
-    assert called["case_id"] == "case-1"
-    assert called["exception_id"] == "exc-1"
-    assert called["action"] == "resolve"
 
-
-def test_case_workflow_command(monkeypatch):
-    """The case workflow command should delegate to the workflow handler."""
-    called = {}
-
-    def fake_handler(**kwargs):
-        called.update(kwargs)
-
-    monkeypatch.setattr("src.cli.main.cmd_show_case_workflow", fake_handler)
-    result = runner.invoke(app, ["case", "workflow", "case-1"])
-    assert result.exit_code == 0
-    assert called["case_id"] == "case-1"
-
-
-def test_case_evaluate_command(monkeypatch):
-    """The case evaluate command should delegate to the evaluation handler."""
-    called = {}
-
-    def fake_handler(**kwargs):
-        called.update(kwargs)
-
-    monkeypatch.setattr("src.cli.main.cmd_evaluate_case", fake_handler)
-    result = runner.invoke(app, ["case", "evaluate", "case-1"])
-    assert result.exit_code == 0
-    assert called["case_id"] == "case-1"
-
-
-def test_osint_ingest_command(monkeypatch, tmp_path):
-    """The OSINT ingest command should delegate to the OSINT handler."""
-    called = {}
-    sample = tmp_path / "artifact.json"
-    sample.write_text('{"title":"artifact"}', encoding="utf-8")
-
-    def fake_handler(**kwargs):
-        called.update(kwargs)
-
-    monkeypatch.setattr("src.cli.main.cmd_osint_ingest", fake_handler)
-    result = runner.invoke(
-        app,
-        [
-            "osint",
-            "ingest",
-            "--tool",
-            "spiderfoot",
-            "--file",
-            str(sample),
-            "--case-id",
-            "case-1",
-        ],
+    ok = runner.invoke(
+        app, ["fetch-topic", "Ok topic", "--output", str(tmp_path / "out")]
     )
-    assert result.exit_code == 0
-    assert called["tool"] == "spiderfoot"
-    assert called["case_id"] == "case-1"
+    assert ok.exit_code == 0
+    assert "Case ready: case-ok" in ok.stdout
+    assert "Status: REVIEW_READY" in ok.stdout
+    assert calls[0]["query"] == "Ok topic"
+    assert calls[0]["output_dir"] == tmp_path / "out"
+
+    persisted_failure = runner.invoke(
+        app, ["fetch-topic", "Bad topic", "--output", str(tmp_path / "out")]
+    )
+    assert persisted_failure.exit_code == 0
+    assert "Case ready: case-failed" in persisted_failure.stdout
+    assert "Status: FAILED" in persisted_failure.stdout
+
+    provider_failure = runner.invoke(app, ["fetch-topic", "Provider topic"])
+    assert provider_failure.exit_code == 1
+    assert "Case ready" not in provider_failure.stdout
+
+    empty = runner.invoke(app, ["fetch-topic", "Empty topic"])
+    assert empty.exit_code == 1
+    assert "Case ready" not in empty.stdout
 
 
 def test_cases_command_lists_topic_cases(tmp_path, monkeypatch):

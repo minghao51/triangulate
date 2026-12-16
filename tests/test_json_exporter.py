@@ -65,23 +65,19 @@ def sample_metadata():
 class TestJSONExporter:
     """Test JSONExporter class."""
 
-    def test_export_creates_file(self, exporter, sample_results, sample_metadata, tmp_path):
-        """Test that export creates a file."""
+    def test_export_creates_file_and_parent_directory(
+        self, exporter, sample_results, sample_metadata, tmp_path
+    ):
+        """Test that export creates the output directory and file."""
         output_path = tmp_path / "output.json"
-
         exporter.export(sample_results, sample_metadata, output_path)
-
         assert output_path.exists()
 
-    def test_export_creates_directory(self, exporter, sample_results, sample_metadata, tmp_path):
-        """Test that export creates output directory if it doesn't exist."""
         output_dir = tmp_path / "subdir" / "output"
-        output_path = output_dir / "results.json"
-
-        exporter.export(sample_results, sample_metadata, output_path)
-
+        nested_path = output_dir / "results.json"
+        exporter.export(sample_results, sample_metadata, nested_path)
         assert output_dir.exists()
-        assert output_path.exists()
+        assert nested_path.exists()
 
     def test_export_valid_json(self, exporter, sample_results, sample_metadata, tmp_path):
         """Test that exported file is valid JSON."""

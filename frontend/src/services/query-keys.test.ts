@@ -9,7 +9,15 @@ import { investigationRunsKey, pipelineStatusKey } from './query-keys';
  * different slice.
  */
 describe('recorded-read query keys', () => {
-  it('includes explicit limit and offset dimensions', () => {
+  it('keeps the 25/page history and the 50/0 selector as distinct entries', () => {
+    expect(investigationRunsKey('case-1', { limit: 25, offset: 0 })).not.toEqual(
+      investigationRunsKey('case-1', { limit: 50, offset: 0 })
+    );
+    expect(investigationRunsKey('case-1', { limit: 25, offset: 25 })).not.toEqual(
+      investigationRunsKey('case-1', { limit: 25, offset: 0 })
+    );
+
+    // Explicit limit/offset dimensions are part of each key.
     expect(investigationRunsKey('case-1', { limit: 25, offset: 50 })).toEqual([
       'investigation-runs',
       'case-1',
@@ -20,23 +28,12 @@ describe('recorded-read query keys', () => {
       'case-1',
       { limit: 25, offset: 25 },
     ]);
-  });
 
-  it('keeps the 25/page history and the 50/0 selector as distinct entries', () => {
-    expect(investigationRunsKey('case-1', { limit: 25, offset: 0 })).not.toEqual(
-      investigationRunsKey('case-1', { limit: 50, offset: 0 })
-    );
-    expect(investigationRunsKey('case-1', { limit: 25, offset: 25 })).not.toEqual(
-      investigationRunsKey('case-1', { limit: 25, offset: 0 })
-    );
-  });
-
-  it('scopes every key to its case', () => {
+    // Every key is scoped to its case.
     expect(investigationRunsKey('case-1')).not.toEqual(investigationRunsKey('case-2'));
     expect(pipelineStatusKey('case-1')).not.toEqual(pipelineStatusKey('case-2'));
-  });
 
-  it('defaults to the documented first page', () => {
+    // Defaults to the documented first page.
     expect(investigationRunsKey('case-1')).toEqual([
       'investigation-runs',
       'case-1',

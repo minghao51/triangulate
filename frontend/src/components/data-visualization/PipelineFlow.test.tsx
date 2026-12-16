@@ -63,46 +63,32 @@ describe('PipelineFlow stage outcomes', () => {
     expect(screen.queryByText('Running')).toBeNull();
   });
 
-  it('claims nothing when several attempts have no usable timestamps', () => {
-    render(
-      <PipelineFlow
-        currentStage="TRIAGE"
-        runHistory={[
-          run({ id: 'a', stage: 'RETRIEVE', status: 'success', timestamp: null }),
-          run({ id: 'b', stage: 'RETRIEVE', status: 'error', timestamp: 'not-a-date' }),
-        ]}
-      />
-    );
-
-    expect(stageLabel('RETRIEVE').getAttribute('aria-label')).toBe('Stage RETRIEVE: Unrecorded');
-  });
-
-  it('does not claim success when a dated success is mixed with an undated error', () => {
-    render(
-      <PipelineFlow
-        currentStage="TRIAGE"
-        runHistory={[
-          run({ id: 'dated', stage: 'RETRIEVE', status: 'success', timestamp: '2026-03-19T10:00:00Z' }),
-          run({ id: 'undated', stage: 'RETRIEVE', status: 'error', timestamp: null }),
-        ]}
-      />
-    );
+  it.each([
+    [
+      'several attempts have no usable timestamps',
+      [
+        run({ id: 'a', stage: 'RETRIEVE', status: 'success', timestamp: null }),
+        run({ id: 'b', stage: 'RETRIEVE', status: 'error', timestamp: 'not-a-date' }),
+      ],
+    ],
+    [
+      'a dated success is mixed with an undated error',
+      [
+        run({ id: 'dated', stage: 'RETRIEVE', status: 'success', timestamp: '2026-03-19T10:00:00Z' }),
+        run({ id: 'undated', stage: 'RETRIEVE', status: 'error', timestamp: null }),
+      ],
+    ],
+    [
+      'tied latest timestamps conflict',
+      [
+        run({ id: 'a', stage: 'RETRIEVE', status: 'success', timestamp: '2026-03-19T10:00:00Z' }),
+        run({ id: 'b', stage: 'RETRIEVE', status: 'error', timestamp: '2026-03-19T10:00:00Z' }),
+      ],
+    ],
+  ])('claims nothing when %s', (_name, history) => {
+    render(<PipelineFlow currentStage="TRIAGE" runHistory={history} />);
 
     // Ordering is unknowable, so no outcome may be claimed.
-    expect(stageLabel('RETRIEVE').getAttribute('aria-label')).toBe('Stage RETRIEVE: Unrecorded');
-  });
-
-  it('does not claim success when tied latest timestamps conflict', () => {
-    render(
-      <PipelineFlow
-        currentStage="TRIAGE"
-        runHistory={[
-          run({ id: 'a', stage: 'RETRIEVE', status: 'success', timestamp: '2026-03-19T10:00:00Z' }),
-          run({ id: 'b', stage: 'RETRIEVE', status: 'error', timestamp: '2026-03-19T10:00:00Z' }),
-        ]}
-      />
-    );
-
     expect(stageLabel('RETRIEVE').getAttribute('aria-label')).toBe('Stage RETRIEVE: Unrecorded');
   });
 
@@ -184,18 +170,17 @@ describe('PipelineFlow mobile-first stage targets', () => {
     expect(stage.textContent).toContain('INVESTIGATE');
     expect(stage.textContent).toContain('Error');
     expect(stage.textContent).toContain('Last recorded case stage');
-    // The ordinal is part of the accessible name, not a floating overlay.
+    // The ordinal is part of the accessible label, not a floating overlay.
     expect(stage.textContent).toContain('4');
     expect(stage.getAttribute('aria-pressed')).toBe('false');
-    expect(stage.className).toContain('pipeline-flow-stage-target');
   });
 
   it('keeps the stage order in the DOM and labels it as configured order', () => {
     render(<PipelineFlow currentStage="RETRIEVE" runHistory={[]} />);
 
-    const order = Array.from(
-      document.querySelectorAll('.pipeline-flow-stage-target')
-    ).map((element) => element.getAttribute('data-stage'));
+    const order = screen
+      .getAllByRole('button', { name: /^Stage / })
+      .map((element) => element.getAttribute('aria-label')?.match(/^Stage ([A-Z]+):/)?.[1]);
     expect(order).toEqual([
       'BOOTSTRAP',
       'RETRIEVE',
@@ -206,15 +191,14 @@ describe('PipelineFlow mobile-first stage targets', () => {
       'REVIEW',
     ]);
 
-    const legend = screen.getByTestId('pipeline-flow-order-legend');
-    expect(legend.textContent).toMatch(/configured order/i);
-    expect(legend.textContent).toMatch(/recorded/i);
+    expect(screen.getByText(/configured order/i)).toBeDefined();
+    expect(screen.getByText(/state recorded on saved stage attempts/i)).toBeDefined();
   });
 
   it('collapses the repeated caveat into one disclosure instead of restating it', () => {
     const { container } = render(<PipelineFlow currentStage="REVIEW" runHistory={[]} />);
 
-    const disclosures = container.querySelectorAll('details.pipeline-flow-caveat');
+    const disclosures = container.querySelectorAll('details');
     expect(disclosures).toHaveLength(1);
     expect(disclosures[0].querySelector('summary')?.textContent).toMatch(/recorded vs configured/i);
     // The full caveat sentence appears exactly once in the component.

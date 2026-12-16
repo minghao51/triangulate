@@ -38,6 +38,7 @@ from src.storage import (
     read_case_owner,
     release_case_ownership,
     validate_case_ownership,
+    validate_or_allow_legacy_writer,
 )
 from src.storage.event_store import store_event_in_db
 
@@ -305,10 +306,22 @@ async def test_conflicting_intake_processing_rejected(tmp_path):
     release_case(tmp_path, case.id, token)
 
 
-@pytest.mark.asyncio
-async def test_review_exception_annotation_evaluation_osint_rejected(
-    monkeypatch, tmp_path
+@pytest.mark.parametrize(
+    ("owner_kind", "owner_ref_id", "writer"),
+    [
+        (OWNER_KIND_RUN, "run-live", "review_defer"),
+        (OWNER_KIND_RUN, "run-live", "exception_status"),
+        (OWNER_KIND_RUN, "run-live", "review_annotation"),
+        (OWNER_KIND_RUN, "run-live", "evaluate"),
+        (OWNER_KIND_RUN, "run-live", "osint"),
+        (OWNER_KIND_REVIEW, None, "ingest_articles"),
+        (OWNER_KIND_REVIEW, None, "exception_status"),
+    ],
+)
+def test_short_writers_rejected_while_case_claimed(
+    tmp_path, owner_kind, owner_ref_id, writer
 ):
+    """Conflicting short writers are refused without side effects under either owner kind."""
     service = make_service(tmp_path)
     case = seed_case(
         service,
@@ -326,26 +339,37 @@ async def test_review_exception_annotation_evaluation_osint_rejected(
     )
     osint_file = tmp_path / "artifact.json"
     osint_file.write_text('{"title": "OSINT note"}', encoding="utf-8")
-    token = claim_case(tmp_path, case.id)
+    token = claim_case(
+        tmp_path, case.id, kind=owner_kind, ref_id=owner_ref_id
+    )
 
     with pytest.raises(CaseWriterConflict):
-        service.review_case(case.id, "defer")
-    with pytest.raises(CaseWriterConflict):
-        service.update_exception_status(case.id, "exc-r02", action="resolve")
-    with pytest.raises(CaseWriterConflict):
-        service.add_review_annotation(
-            case.id,
-            target_type="case",
-            target_id=case.id,
-            annotation_type="note",
-            content="Blocked",
-        )
-    with pytest.raises(CaseWriterConflict):
-        service.evaluate_case(case.id)
-    with pytest.raises(CaseWriterConflict):
-        service.ingest_osint_artifact(
-            tool="test", file_path=osint_file, case_id=case.id
-        )
+        if writer == "review_defer":
+            service.review_case(case.id, "defer")
+        elif writer == "exception_status":
+            service.update_exception_status(case.id, "exc-r02", action="resolve")
+        elif writer == "review_annotation":
+            service.add_review_annotation(
+                case.id,
+                target_type="case",
+                target_id=case.id,
+                annotation_type="note",
+                content="Blocked",
+            )
+        elif writer == "evaluate":
+            service.evaluate_case(case.id)
+        elif writer == "osint":
+            service.ingest_osint_artifact(
+                tool="test", file_path=osint_file, case_id=case.id
+            )
+        elif writer == "ingest_articles":
+            service.ingest_articles(
+                [{"url": "https://example.com/new", "title": "New", "content": "Body"}],
+                capture_type="source_ingest",
+                case_id=case.id,
+            )
+        else:
+            raise AssertionError(f"unknown writer: {writer}")
 
     session = db_session(tmp_path)
     try:
@@ -355,13 +379,21 @@ async def test_review_exception_annotation_evaluation_osint_rejected(
         queue = (stored.metadata_json or {}).get("exception_queue", [])
         assert queue[0]["status"] == "open"
         assert session.execute(select(ReviewAnnotation)).first() is None
+        assert session.execute(select(IntakeItem)).first() is None
+        assert session.execute(select(Event)).first() is None
     finally:
         session.close()
+    current = owner(tmp_path, case.id)
+    assert current.is_owned
+    assert current.kind == owner_kind
+    assert current.ref_id == owner_ref_id
     release_case(tmp_path, case.id, token)
-
-    reviewed = service.review_case(case.id, "defer")
-    assert reviewed.status == CaseStatus.REVIEW_READY
     assert not owner(tmp_path, case.id).is_owned
+
+    if writer == "review_defer":
+        reviewed = service.review_case(case.id, "defer")
+        assert reviewed.status == CaseStatus.REVIEW_READY
+        assert not owner(tmp_path, case.id).is_owned
 
 
 def test_defer_conflict_on_terminal_case_leaves_decision_untouched(tmp_path):
@@ -512,6 +544,65 @@ def test_stale_token_cannot_commit_after_takeover(tmp_path):
     release_case(tmp_path, case.id, new_token)
 
 
+def test_supplied_token_on_unowned_case_cannot_use_legacy_path(tmp_path):
+    """A superseded writer's token must not fall back to the token-less legacy path."""
+    service = make_service(tmp_path)
+    case = seed_case(service)
+    assert not owner(tmp_path, case.id).is_owned
+
+    session = db_session(tmp_path)
+    try:
+        # The historical single-writer path remains valid without a token.
+        validate_or_allow_legacy_writer(session, case.id, None)
+        with pytest.raises(CaseWriterConflict) as excinfo:
+            validate_or_allow_legacy_writer(
+                session, case.id, new_writer_token(), operation="direct_event"
+            )
+    finally:
+        session.close()
+
+    assert excinfo.value.operation == "direct_event"
+    assert excinfo.value.active_kind is None
+    assert excinfo.value.active_ref_id is None
+    assert "not the active owner" in str(excinfo.value)
+
+
+def test_release_with_stale_token_reports_false_and_keeps_new_owner(tmp_path):
+    """A superseded writer's release must not clear a new owner."""
+    service = make_service(tmp_path)
+    case = seed_case(service)
+    old_token = claim_case(tmp_path, case.id, ref_id="run-old")
+
+    session = db_session(tmp_path)
+    try:
+        invalidate_case_ownership(session, case.id, expected_ref_id="run-old")
+        session.commit()
+    finally:
+        session.close()
+    new_token = claim_case(tmp_path, case.id, ref_id="run-new")
+
+    session = db_session(tmp_path)
+    try:
+        assert release_case_ownership(session, case.id, old_token) is False
+        session.commit()
+    finally:
+        session.close()
+
+    current = owner(tmp_path, case.id)
+    assert current.is_owned
+    assert current.token == new_token
+    assert current.kind == OWNER_KIND_RUN
+    assert current.ref_id == "run-new"
+
+    session = db_session(tmp_path)
+    try:
+        assert release_case_ownership(session, case.id, new_token) is True
+        session.commit()
+    finally:
+        session.close()
+    assert not owner(tmp_path, case.id).is_owned
+
+
 def test_direct_event_write_rejected_while_owned_and_legacy_allowed(tmp_path):
     service = make_service(tmp_path)
     case = seed_case(service)
@@ -607,24 +698,6 @@ async def test_interrupted_run_cannot_commit_retrieve_stage(monkeypatch, tmp_pat
         )
     finally:
         session.close()
-    assert not owner(tmp_path, case.id).is_owned
-
-
-def test_review_kind_claim_blocks_other_short_writers(tmp_path):
-    service = make_service(tmp_path)
-    case = seed_case(service)
-    review_token = claim_case(tmp_path, case.id, kind=OWNER_KIND_REVIEW, ref_id=None)
-
-    with pytest.raises(CaseWriterConflict):
-        service.ingest_articles(
-            [{"url": "https://example.com/x", "title": "X", "content": "Body"}],
-            capture_type="source_ingest",
-            case_id=case.id,
-        )
-    with pytest.raises(CaseWriterConflict):
-        service.update_exception_status(case.id, "missing", action="resolve")
-
-    release_case(tmp_path, case.id, review_token)
     assert not owner(tmp_path, case.id).is_owned
 
 

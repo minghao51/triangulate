@@ -193,7 +193,7 @@ describe('A02 corroboration graph controls', () => {
     expect(screen.getByRole('button', { name: 'Export data (JSON)' })).toBeDefined();
   });
 
-  it('shows a missing controversy score as unavailable, not zero', async () => {
+  it('shows a missing controversy score as unavailable and the selected node\'s recorded status', async () => {
     loadedScenario();
     renderNetwork();
 
@@ -203,15 +203,11 @@ describe('A02 corroboration graph controls', () => {
     expect(within(inspector).getByText('Controversy')).toBeDefined();
     expect(within(inspector).getByText('Unavailable')).toBeDefined();
     expect(within(inspector).queryByText('0.00')).toBeNull();
-  });
 
-  it('badges the selected node with its recorded status', async () => {
-    loadedScenario();
-    renderNetwork();
-
-    fireEvent.click(await screen.findByRole('button', { name: 'Select claim cl-contested' }));
-    const inspector = await screen.findByTestId('network-inspector');
-    expect(within(inspector).getByText('contested')).toBeDefined();
+    // Selecting a contested claim badges it with its recorded status.
+    fireEvent.click(screen.getByRole('button', { name: 'Select claim cl-contested' }));
+    const contestedInspector = await screen.findByTestId('network-inspector');
+    expect(within(contestedInspector).getByText('contested')).toBeDefined();
   });
 
   it('renders and exports the same filtered nodes and edges', async () => {
@@ -234,6 +230,10 @@ describe('A02 corroboration graph controls', () => {
       'reported_by',
     ]);
 
+    // Select an evidence node so filtering evidence out must clear the inspector.
+    fireEvent.click(screen.getByRole('button', { name: 'Select evidence ev-1' }));
+    expect(await screen.findByTestId('network-inspector')).toBeDefined();
+
     // Toggle Evidence off: the canvas model and the export lose it together.
     // The inferred party mention survives, because neither endpoint went away.
     fireEvent.click(screen.getByRole('checkbox', { name: 'Evidence' }));
@@ -241,6 +241,8 @@ describe('A02 corroboration graph controls', () => {
     await waitFor(() =>
       expect(screen.getByTestId('graph-canvas-stub').getAttribute('data-edge-count')).toBe('1')
     );
+    await waitFor(() => expect(screen.queryByTestId('network-inspector')).toBeNull());
+    expect(screen.getByText('Select a node to view details')).toBeDefined();
     expect(screen.getByTestId('graph-canvas-stub').getAttribute('data-node-count')).toBe('3');
 
     const filtered = await exportGraph();
@@ -254,19 +256,6 @@ describe('A02 corroboration graph controls', () => {
     await waitFor(() =>
       expect(screen.getByTestId('graph-canvas-stub').getAttribute('data-edge-count')).toBe('3')
     );
-  });
-
-  it('clears the inspector when the selected node is filtered out', async () => {
-    loadedScenario();
-    renderNetwork();
-
-    fireEvent.click(await screen.findByRole('button', { name: 'Select claim cl-reported' }));
-    expect(await screen.findByTestId('network-inspector')).toBeDefined();
-
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Claim' }));
-
-    await waitFor(() => expect(screen.queryByTestId('network-inspector')).toBeNull());
-    expect(screen.getByText('Select a node to view details')).toBeDefined();
   });
 
   it('clears the inspector when a poll removes the selected entity', async () => {
@@ -342,13 +331,8 @@ describe('A02 corroboration graph controls', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Select claim cl-contested' }));
     expect(screen.getByRole('button', { name: 'Select claim cl-contested' }).getAttribute('aria-pressed')).toBe('true');
     expect(await screen.findByTestId('network-inspector')).toBeDefined();
-  });
 
-  it('keeps case links and a refresh control', async () => {
-    loadedScenario();
-    renderNetwork();
-
-    await screen.findByTestId('graph-canvas-stub');
+    // Case links and the refresh control stay available alongside the legend.
     expect(screen.getByRole('link', { name: /back to case overview/i }).getAttribute('href')).toBe('/cases/case-1');
     expect(screen.getByRole('link', { name: /open the claims view/i }).getAttribute('href')).toBe('/cases/case-1/claims');
     expect(screen.getByRole('button', { name: 'Refresh network data' })).toBeDefined();

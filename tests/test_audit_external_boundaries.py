@@ -179,16 +179,15 @@ def test_newsapi_optional_query_params_are_omitted_when_not_supplied(newsapi) ->
     client, fake = newsapi({"status": "ok", "articles": []})
 
     assert client.fetch_everything() == []
-    _, params = fake.get_calls[0]
+    url, params = fake.get_calls[0]
+    assert url == "https://newsapi.org/v2/everything"
     assert params == {"apiKey": "test-key", "language": "en", "pageSize": 50}
 
-
-def test_newsapi_custom_base_url_is_used(newsapi) -> None:
-    client, fake = newsapi({"status": "ok", "articles": []}, base_url="https://n.test/v9")
-
-    client.fetch_everything(query="x")
-
-    assert fake.get_calls[0][0] == "https://n.test/v9/everything"
+    custom, custom_fake = newsapi(
+        {"status": "ok", "articles": []}, base_url="https://n.test/v9"
+    )
+    custom.fetch_everything(query="x")
+    assert custom_fake.get_calls[0][0] == "https://n.test/v9/everything"
 
 
 def test_newsapi_error_status_payload_returns_empty_list(newsapi) -> None:
@@ -241,14 +240,6 @@ def test_newsapi_malformed_articles_are_omitted_not_fabricated(newsapi) -> None:
 
     assert [article["title"] for article in articles] == ["Valid"]
     assert articles[0]["content"] == ""
-
-
-def test_newsapi_close_delegates_to_http_client(newsapi) -> None:
-    client, fake = newsapi({"status": "ok", "articles": []})
-
-    client.close()
-
-    assert fake.closed is True
 
 
 # --------------------------------------------------------------------------- #
@@ -381,6 +372,15 @@ def test_url_capture_primary_success_uses_placeholder_title_without_metadata(
     assert result["title"] == "Untitled Article"
     assert result["content"] == "C" * 250
 
+    # The fallback path uses the same placeholder when the page has no <title>.
+    monkeypatch.setattr(trafilatura, "fetch_url", lambda url: None)
+    _install_async_client(
+        monkeypatch, _FakeAsyncResponse("<html><body><p>body only</p></body></html>")
+    )
+    fallback = asyncio.run(fetch_article_content("https://example.com/story"))
+    assert fallback["title"] == "Untitled Article"
+    assert fallback["content"] == "body only"
+
 
 def test_url_capture_metadata_failure_does_not_fabricate_metadata(
     monkeypatch: pytest.MonkeyPatch,
@@ -447,20 +447,6 @@ def test_url_capture_fallback_without_article_selectors_uses_paragraphs(
 
     assert result["title"] == "Heading"
     assert result["content"] == "short body"
-
-
-def test_url_capture_fallback_uses_placeholder_title_when_page_has_no_title(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(trafilatura, "fetch_url", lambda url: None)
-    _install_async_client(
-        monkeypatch, _FakeAsyncResponse("<html><body><p>body only</p></body></html>")
-    )
-
-    result = asyncio.run(fetch_article_content("https://example.com/story"))
-
-    assert result["title"] == "Untitled Article"
-    assert result["content"] == "body only"
 
 
 def test_url_capture_fallback_fetch_error_propagates_to_caller(
@@ -715,7 +701,8 @@ def test_geocode_cache_hit_does_not_geocode_twice(geocoder) -> None:
     state = geocoder(lambda text, kwargs: _FakeLocation())
 
     first = bw._geocode_location("Gaza")
-    second = bw._geocode_location("Gaza")
+    # The cache key is the normalised text, so padding shares the same entry.
+    second = bw._geocode_location("  Gaza  ")
 
     assert first == bw.GeoResult(country_code="PS", lat=31.5, lon=34.45)
     assert second == first
@@ -727,17 +714,6 @@ def test_geocode_cache_hit_does_not_geocode_twice(geocoder) -> None:
     assert state["instance"].init_kwargs == {
         "user_agent": "triangulate-investigation-toolkit"
     }
-    assert bw._geocode_location_cached.cache_info().hits == 1
-
-
-def test_geocode_cache_key_is_stripped_so_padding_shares_one_entry(
-    geocoder,
-) -> None:
-    """The cache key is the normalised text, so padding is not a second entry."""
-    state = geocoder(lambda text, kwargs: _FakeLocation())
-
-    assert bw._geocode_location("  Gaza  ") == bw._geocode_location("Gaza")
-    assert [text for text, _ in state["calls"]] == ["Gaza"]
     assert bw._geocode_location_cached.cache_info().hits == 1
     assert bw._geocode_location_cached.cache_info().misses == 1
 

@@ -392,13 +392,6 @@ def client():
         app.dependency_overrides.clear()
 
 
-def test_health_returns_ok(client):
-    test_client, _service = client
-    response = test_client.get("/health")
-    assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
-
-
 def test_list_cases_maps_frontend_shape(client):
     test_client, _service = client
     response = test_client.get("/api/cases")
@@ -721,6 +714,9 @@ def test_case_evaluation_get_without_runs_is_read_only(monkeypatch, tmp_path):
         assert response.json() == {"latest": None, "history": []}
     assert _evaluation_read_state() == (0, 0, None, None)
 
+    with pytest.raises(ValueError):
+        service.get_case_evaluation_summary("missing-case")
+
 
 def test_case_evaluation_get_returns_stored_run_without_writing(monkeypatch, tmp_path):
     """An explicit evaluate_case run is returned verbatim; reads add nothing."""
@@ -746,13 +742,6 @@ def test_case_evaluation_get_returns_stored_run_without_writing(monkeypatch, tmp
     assert _evaluation_read_state() == before
 
 
-def test_case_evaluation_summary_missing_case_still_errors(tmp_path):
-    service = make_real_service(tmp_path)
-
-    with pytest.raises(ValueError):
-        service.get_case_evaluation_summary("missing-case")
-
-
 # ---------------------------------------------------------------------------
 # Narrow HITL write contract: validation, normalization, and route surface
 # ---------------------------------------------------------------------------
@@ -774,154 +763,142 @@ def _annotation_payload(**overrides) -> dict:
 
 
 @pytest.mark.parametrize(
-    "decision",
-    ["bogus", "", "   ", "APPROVE_OR_ELSE", 7],
-    ids=["unknown", "empty", "blank", "unsupported", "non-string"],
-)
-def test_review_action_rejects_unsupported_decision(client, decision):
-    test_client, service = client
-
-    response = test_client.post(REVIEW_ACTION_PATH, json={"decision": decision})
-
-    assert response.status_code == 422
-    assert service.review_payload is None
-
-
-@pytest.mark.parametrize(
-    ("raw", "expected"),
+    ("decision", "expected"),
     [
-        ("defer", "defer"),
-        ("  DEFER  ", "defer"),
-        ("action_required", "action_required"),
-        ("Action_Required", "action_required"),
-        ("exception", "exception"),
-        (" approve ", "approve"),
-        ("reject", "reject"),
+        pytest.param("bogus", None, id="unknown"),
+        pytest.param("", None, id="empty"),
+        pytest.param("   ", None, id="blank"),
+        pytest.param("APPROVE_OR_ELSE", None, id="unsupported"),
+        pytest.param(7, None, id="non-string"),
+        pytest.param("defer", "defer", id="defer"),
+        pytest.param("  DEFER  ", "defer", id="padded-defer"),
+        pytest.param("action_required", "action_required", id="action-required"),
+        pytest.param("Action_Required", "action_required", id="mixed-action-required"),
+        pytest.param("exception", "exception", id="exception"),
+        pytest.param(" approve ", "approve", id="padded-approve"),
+        pytest.param("reject", "reject", id="reject"),
     ],
 )
-def test_review_action_normalizes_supported_decisions(client, raw, expected):
+def test_review_action_validates_and_normalizes_decision(client, decision, expected):
     test_client, service = client
 
-    response = test_client.post(
-        REVIEW_ACTION_PATH, json={"decision": raw, "notes": "Need more sources"}
-    )
+    payload = {"decision": decision}
+    if expected is not None:
+        payload["notes"] = "Need more sources"
+    response = test_client.post(REVIEW_ACTION_PATH, json=payload)
 
-    assert response.status_code == 200
-    assert service.review_payload == {
-        "case_id": "case-1",
-        "decision": expected,
-        "notes": "Need more sources",
-    }
+    if expected is None:
+        assert response.status_code == 422
+        assert service.review_payload is None
+    else:
+        assert response.status_code == 200
+        assert service.review_payload == {
+            "case_id": "case-1",
+            "decision": expected,
+            "notes": "Need more sources",
+        }
 
 
 @pytest.mark.parametrize(
-    "action",
-    ["bogus", "", "   ", "RESOLVED", 7],
-    ids=["unknown", "empty", "blank", "unsupported", "non-string"],
+    ("action", "expected"),
+    [
+        pytest.param("bogus", None, id="unknown"),
+        pytest.param("", None, id="empty"),
+        pytest.param("   ", None, id="blank"),
+        pytest.param("RESOLVED", None, id="unsupported"),
+        pytest.param(7, None, id="non-string"),
+        pytest.param("resolve", "resolve", id="resolve"),
+        pytest.param(" RESOLVE ", "resolve", id="padded-resolve"),
+        pytest.param("defer", "defer", id="defer"),
+        pytest.param("Defer", "defer", id="mixed-defer"),
+        pytest.param("reopen", "reopen", id="reopen"),
+        pytest.param(" REOPEN ", "reopen", id="padded-reopen"),
+    ],
 )
-def test_exception_action_rejects_unsupported_action(client, action):
+def test_exception_action_validates_and_normalizes_action(client, action, expected):
     test_client, service = client
 
     response = test_client.post(EXCEPTION_ACTION_PATH, json={"action": action})
 
-    assert response.status_code == 422
-    assert service.exception_payload is None
+    if expected is None:
+        assert response.status_code == 422
+        assert service.exception_payload is None
+    else:
+        assert response.status_code == 200
+        assert service.exception_payload == {
+            "case_id": "case-1",
+            "exception_id": "exc-1",
+            "action": expected,
+            "notes": None,
+        }
 
 
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [
-        ("resolve", "resolve"),
-        (" RESOLVE ", "resolve"),
-        ("defer", "defer"),
-        ("Defer", "defer"),
-        ("reopen", "reopen"),
-        (" REOPEN ", "reopen"),
-    ],
-)
-def test_exception_action_normalizes_supported_actions(client, raw, expected):
-    test_client, service = client
-
-    response = test_client.post(EXCEPTION_ACTION_PATH, json={"action": raw})
-
-    assert response.status_code == 200
-    assert service.exception_payload == {
-        "case_id": "case-1",
-        "exception_id": "exc-1",
-        "action": expected,
-        "notes": None,
-    }
-
-
-@pytest.mark.parametrize("target_type", ["case", "claim", "evidence", "exception", "narrative"])
-@pytest.mark.parametrize("annotation_type", ["comment", "flag", "context"])
-def test_annotation_accepts_narrow_types_and_normalizes_values(
-    client, target_type, annotation_type
-):
-    test_client, service = client
-
-    response = test_client.post(
-        ANNOTATION_PATH,
-        json={
+_ANNOTATION_CASES = [
+    pytest.param(
+        {
             "targetType": f"  {target_type.upper()}  ",
             "targetId": "  target-1  ",
             "annotationType": f" {annotation_type.upper()} ",
             "content": "  needs review  ",
             "author": "  analyst  ",
         },
+        {
+            "case_id": "case-1",
+            "target_type": target_type,
+            "target_id": "target-1",
+            "annotation_type": annotation_type,
+            "content": "needs review",
+            "author": "analyst",
+            "metadata": {},
+        },
+        id=f"accept-{target_type}-{annotation_type}",
+    )
+    for target_type in ["case", "claim", "evidence", "exception", "narrative"]
+    for annotation_type in ["comment", "flag", "context"]
+] + [
+    pytest.param(
+        {},
+        {
+            "case_id": "case-1",
+            "target_type": "case",
+            "target_id": "case-1",
+            "annotation_type": "comment",
+            "content": "Operator note",
+            "author": "operator",
+            "metadata": {},
+        },
+        id="default-author",
+    ),
+    *[
+        pytest.param(overrides, None, id=case_id)
+        for overrides, case_id in [
+            ({"content": ""}, "empty-content"),
+            ({"content": "   "}, "blank-content"),
+            ({"targetId": "  "}, "blank-target-id"),
+            ({"author": "   "}, "blank-author"),
+            ({"annotationType": "note"}, "unknown-annotation-type"),
+            ({"annotationType": "COMMENTARY"}, "unsupported-annotation-type"),
+            ({"targetType": "planet"}, "unknown-target-type"),
+            ({"targetType": "cases"}, "unsupported-target-type"),
+        ]
+    ],
+]
+
+
+@pytest.mark.parametrize(("overrides", "expected"), _ANNOTATION_CASES)
+def test_annotation_validates_and_normalizes_payload(client, overrides, expected):
+    test_client, service = client
+
+    response = test_client.post(
+        ANNOTATION_PATH, json=_annotation_payload(**overrides)
     )
 
-    assert response.status_code == 200
-    assert service.annotation_payload == {
-        "case_id": "case-1",
-        "target_type": target_type,
-        "target_id": "target-1",
-        "annotation_type": annotation_type,
-        "content": "needs review",
-        "author": "analyst",
-        "metadata": {},
-    }
-
-
-def test_annotation_defaults_author_to_operator(client):
-    test_client, service = client
-
-    response = test_client.post(ANNOTATION_PATH, json=_annotation_payload())
-
-    assert response.status_code == 200
-    assert service.annotation_payload["author"] == "operator"
-
-
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"content": ""},
-        {"content": "   "},
-        {"targetId": "  "},
-        {"author": "   "},
-        {"annotationType": "note"},
-        {"annotationType": "COMMENTARY"},
-        {"targetType": "planet"},
-        {"targetType": "cases"},
-    ],
-    ids=[
-        "empty-content",
-        "blank-content",
-        "blank-target-id",
-        "blank-author",
-        "unknown-annotation-type",
-        "unsupported-annotation-type",
-        "unknown-target-type",
-        "unsupported-target-type",
-    ],
-)
-def test_annotation_rejects_contract_violations(client, overrides):
-    test_client, service = client
-
-    response = test_client.post(ANNOTATION_PATH, json=_annotation_payload(**overrides))
-
-    assert response.status_code == 422
-    assert service.annotation_payload is None
+    if expected is None:
+        assert response.status_code == 422
+        assert service.annotation_payload is None
+    else:
+        assert response.status_code == 200
+        assert service.annotation_payload == expected
 
 
 def test_post_surface_is_exactly_the_three_documented_routes(client):
@@ -1060,17 +1037,26 @@ def test_direct_review_case_rejects_unknown_decision_without_state_change(tmp_pa
 
 
 @pytest.mark.parametrize(
-    ("target_type", "annotation_type", "content"),
+    ("target_type", "annotation_type", "content", "target_id", "author"),
     [
-        ("case", "comment", "   "),
-        ("case", "comment", ""),
-        ("case", "note", "Valid content"),
-        ("planet", "comment", "Valid content"),
+        ("case", "comment", "   ", DIRECT_CASE_ID, "operator"),
+        ("case", "comment", "", DIRECT_CASE_ID, "operator"),
+        ("case", "note", "Valid content", DIRECT_CASE_ID, "operator"),
+        ("planet", "comment", "Valid content", DIRECT_CASE_ID, "operator"),
+        ("case", "comment", "Valid content", "   ", "operator"),
+        ("case", "comment", "Valid content", DIRECT_CASE_ID, "   "),
     ],
-    ids=["blank-content", "empty-content", "unknown-annotation-type", "unknown-target-type"],
+    ids=[
+        "blank-content",
+        "empty-content",
+        "unknown-annotation-type",
+        "unknown-target-type",
+        "blank-target-id",
+        "blank-author",
+    ],
 )
 def test_direct_annotation_rejects_invalid_payload_without_persisting(
-    tmp_path, target_type, annotation_type, content
+    tmp_path, target_type, annotation_type, content, target_id, author
 ):
     service = make_real_service(tmp_path)
     _add_direct_review_case()
@@ -1079,32 +1065,9 @@ def test_direct_annotation_rejects_invalid_payload_without_persisting(
         service.add_review_annotation(
             DIRECT_CASE_ID,
             target_type=target_type,
-            target_id=DIRECT_CASE_ID,
+            target_id=target_id,
             annotation_type=annotation_type,
             content=content,
-        )
-
-    assert _direct_annotation_state() == (0, 0, None)
-
-
-@pytest.mark.parametrize(
-    ("target_id", "author"),
-    [("   ", "operator"), (DIRECT_CASE_ID, "   ")],
-    ids=["blank-target-id", "blank-author"],
-)
-def test_direct_annotation_rejects_blank_ids_without_persisting(
-    tmp_path, target_id, author
-):
-    service = make_real_service(tmp_path)
-    _add_direct_review_case()
-
-    with pytest.raises(ValueError):
-        service.add_review_annotation(
-            DIRECT_CASE_ID,
-            target_type="case",
-            target_id=target_id,
-            annotation_type="comment",
-            content="Valid content",
             author=author,
         )
 

@@ -63,17 +63,6 @@ export function clearExceptionRowAttempts(caseId?: string): void {
   else rowAttemptsByCase.clear();
 }
 
-/** States in which an ordinary POST is forbidden for this row. */
-export function blocksRowPost(attempt: RowAttempt): boolean {
-  if (attempt.recoveryPending) return true;
-  return (
-    attempt.state.kind === 'pending' ||
-    attempt.state.kind === 'refresh-failed' ||
-    attempt.state.kind === 'uncertain' ||
-    attempt.state.kind === 'reconciled'
-  );
-}
-
 /** A recorded action may only be retried while the row still permits it. */
 export function actionEligible(exception: Exception, action: string): boolean {
   if (action === 'resolve' || action === 'defer') return exception.isOpen;

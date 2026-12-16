@@ -2,10 +2,15 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { Exception } from '../../types/backend-models';
 import { getExceptionsForCase, submitExceptionAction } from '../../services/api';
-import { ApiError } from '../../services/api-error';
+import {
+  ackIdentifiesCase,
+  blocksOrdinaryPost,
+  messageOf,
+  writeStateFromError,
+  WRITE_TONE_COLOR,
+} from '../write-outcome';
 import {
   actionEligible,
-  blocksRowPost,
   rowAttemptsFor,
   storeRowAttempts,
   type RowAttempt,
@@ -91,51 +96,6 @@ const ROW_WRITE_COPY: Record<RowWriteKind, RowWriteCopy> = {
   },
 };
 
-const ROW_TONE_COLOR: Record<RowWriteCopy['tone'], string> = {
-  success: '#00ff9d',
-  warning: '#ffb800',
-  danger: '#ff4757',
-  info: '#00d4ff',
-};
-
-/**
- * Classify a failed POST.
- *
- * 409 (writer conflict at admission), 422 (invalid/blocked action) and the known
- * 404 (missing case/exception) refuse the write before it is applied. Any other
- * response — 5xx, an unexpected 4xx — or no response at all can arrive after the
- * write committed, so it is an unknown outcome, never a rejection.
- */
-function rowStateFromError(error: unknown): RowWriteState {
-  if (error instanceof ApiError) {
-    if (error.status === 409) return { kind: 'conflict', detail: error.message };
-    if (error.status === 422) return { kind: 'blocked', detail: error.message };
-    if (error.status === 404) return { kind: 'failed', detail: `404: ${error.message}` };
-    return {
-      kind: 'uncertain',
-      detail: `The server answered ${error.status} (${error.message}); that is not proof this action was refused.`,
-    };
-  }
-  return { kind: 'uncertain', detail: error instanceof Error ? error.message : null };
-}
-
-function messageOf(error: unknown): string | null {
-  return error instanceof Error ? error.message : null;
-}
-
-/**
- * The exception action answers with the updated case (`CaseListItem`), which
- * always carries the case `id`. An ack that names a different case — or names
- * no case at all — cannot identify the expected recorded result, so it is
- * ambiguous rather than acknowledged and the follow-up read is the only
- * evidence reported.
- */
-function ackIdentifiesCase(ack: unknown, caseId: string): boolean {
-  if (ack === null || typeof ack !== 'object') return false;
-  const id = (ack as { id?: unknown }).id;
-  return typeof id === 'string' && id === caseId;
-}
-
 interface ExceptionAttemptInput {
   payload: ExceptionActionPayload;
   attemptId: number;
@@ -146,7 +106,7 @@ const RowStateBanner: React.FC<{ state: RowWriteState; children?: React.ReactNod
   children,
 }) => {
   const copy = ROW_WRITE_COPY[state.kind];
-  const color = ROW_TONE_COLOR[copy.tone];
+  const color = WRITE_TONE_COLOR[copy.tone];
   return (
     <div
       role={copy.role}
@@ -321,7 +281,7 @@ const ExceptionsTab: React.FC<ExceptionsTabProps> = ({ caseId, refreshToken = 0 
               ...rows,
               [payload.exceptionId]: {
                 ...rows[payload.exceptionId],
-                state: rowStateFromError(error),
+                state: writeStateFromError(error),
               },
             }
           : rows
@@ -377,7 +337,7 @@ const ExceptionsTab: React.FC<ExceptionsTabProps> = ({ caseId, refreshToken = 0 
     // silently dropped after the click.
     if (Object.values(rows).some((attempt) => attempt.state.kind === 'pending')) return;
     const current = rows[exceptionId];
-    if (current && blocksRowPost(current)) return;
+    if (current && blocksOrdinaryPost(current.state, current.recoveryPending)) return;
     startActionAttempt({ caseId, exceptionId, action });
   };
 
@@ -563,7 +523,8 @@ const ExceptionsTab: React.FC<ExceptionsTabProps> = ({ caseId, refreshToken = 0 
           // One POST at a time: while a row posts, other rows wait instead of
           // accepting a click that would be refused.
           const rowDisabled = rowAttempt
-            ? blocksRowPost(rowAttempt) || (anyRowPending && !rowBusy)
+            ? blocksOrdinaryPost(rowAttempt.state, rowAttempt.recoveryPending) ||
+              (anyRowPending && !rowBusy)
             : anyRowPending;
           return (
             <div

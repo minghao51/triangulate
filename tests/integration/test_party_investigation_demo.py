@@ -179,14 +179,23 @@ async def _test_formatted_output():
     # Format results
     formatted = format_workflow_results(final_state)
 
-    # Assertions
-    assert isinstance(formatted, str), "Formatted output should be a string"
-    assert len(formatted) > 0, "Formatted output should not be empty"
+    # The workflow result is structured, and the formatted document reflects it.
+    assert isinstance(final_state, dict)
+    claims = final_state.get("claims", [])
+    parties = final_state.get("parties", {}).get("parties", [])
+    investigations = final_state.get("party_investigations", [])
+    determinations = final_state.get("final_determinations", [])
+    assert isinstance(claims, list)
+    assert isinstance(parties, list)
+    assert isinstance(investigations, list)
+    assert isinstance(determinations, list)
 
-    # Check that key sections are present
-    if len(final_state.get("claims", [])) > 0:
-        assert "PARTY INVESTIGATION WORKFLOW RESULTS" in formatted or "CLAIMS" in formatted, \
-            "Formatted output should contain results"
+    assert isinstance(formatted, str)
+    assert "PARTY INVESTIGATION WORKFLOW RESULTS" in formatted
+    assert f"Claims Extracted: {len(claims)}" in formatted
+    assert f"Parties Identified: {len(parties)}" in formatted
+    assert f"Party Investigations: {len(investigations)}" in formatted
+    assert f"Final Determinations: {len(determinations)}" in formatted
 
 
 # ============================================================================

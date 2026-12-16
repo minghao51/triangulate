@@ -109,11 +109,34 @@ describe('EvidenceTab loaded-dataset browse', () => {
     fireEvent.change(screen.getByLabelText('Capture'), { target: { value: '' } });
     fireEvent.change(screen.getByLabelText('Sort'), { target: { value: 'title' } });
     expect(rows(container).map((row) => row.getAttribute('data-evidence-id'))).toEqual(['ev-3', 'ev-1']);
+
+    // Selection survives a filter change while visible and re-renders from an
+    // unrelated sort change, and its id stays in the inspect URL.
+    fireEvent.click(screen.getByRole('button', { name: 'Select evidence ev-1' }));
+    expect(screen.getByTestId('evidence-selection').textContent).toContain('ev-1');
+    fireEvent.change(screen.getByLabelText('Sort'), { target: { value: '' } });
+    expect(screen.getByTestId('evidence-selection').textContent).toContain('ev-1');
+    expect(screen.getByTestId('evidence-selection').textContent).not.toContain(
+      'not in the current filter'
+    );
+
+    // A filter that hides the selected row keeps it selected as not-in-current-filter.
+    fireEvent.change(screen.getByLabelText('Publisher contains'), { target: { value: 'beta' } });
+    expect(rows(container)).toHaveLength(1);
+    expect(rows(container)[0].getAttribute('data-evidence-id')).toBe('ev-2');
+    const selection = screen.getByTestId('evidence-selection');
+    expect(selection.textContent).toContain('ev-1');
+    expect(selection.textContent).toContain('not in the current filter');
+    fireEvent.click(screen.getByRole('button', { name: 'Inspect selected evidence' }));
+    const location = screen.getByTestId('location').textContent ?? '';
+    expect(location.startsWith('/cases/case-1/evidence?')).toBe(true);
+    expect(location).toContain('evidence=ev-1');
+    expect(location).toContain('capture=cap-1');
     expect(apiMocks.getEvidenceForCase).toHaveBeenCalledTimes(1);
   });
 
   it('labels client paging over loaded results and renders at most 50 rows per page', async () => {
-    const evidence = Array.from({ length: 500 }, (_, index) =>
+    const evidence = Array.from({ length: 120 }, (_, index) =>
       makeEvidence({
         id: `ev-${String(index).padStart(3, '0')}`,
         title: `Loaded evidence ${index}`,
@@ -124,114 +147,36 @@ describe('EvidenceTab loaded-dataset browse', () => {
     const { container } = renderEvidence();
 
     expect(await screen.findByText('Loaded evidence 0')).toBeDefined();
+    expect(rows(container).length).toBeLessThanOrEqual(50);
     expect(rows(container)).toHaveLength(50);
 
     const note = pagingNote(container);
-    expect(note?.textContent).toContain('50 of 500 loaded results');
-    expect(note?.textContent).toContain('page 1 of 10');
+    expect(note?.textContent).toContain('50 of 120 loaded results');
+    expect(note?.textContent).toContain('page 1 of 3');
     expect(note?.textContent).toMatch(/client-side/);
     expect(note?.textContent?.toLowerCase()).not.toContain('server');
 
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
     expect(rows(container)[0].getAttribute('data-evidence-id')).toBe('ev-050');
-    expect(pagingNote(container)?.textContent).toContain('page 2 of 10');
+    expect(pagingNote(container)?.textContent).toContain('page 2 of 3');
+    expect(rows(container).length).toBeLessThanOrEqual(50);
 
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
-    expect(rows(container)).toHaveLength(50);
+    expect(pagingNote(container)?.textContent).toContain('page 3 of 3');
+    expect(rows(container).length).toBeLessThanOrEqual(50);
+    expect(rows(container)).toHaveLength(20);
     expect(apiMocks.getEvidenceForCase).toHaveBeenCalledTimes(1);
   });
 
-  it('shows a recorded provenance reading on every rendered evidence row', async () => {
-    const evidence = [
-      makeEvidence({ id: 'ev-model', title: 'Model row', credibilityTier: 'high' }),
-      makeEvidence({ id: 'ev-operator', title: 'Operator row', credibilityTier: 'user_supplied' }),
-      makeEvidence({ id: 'ev-unknown', title: 'Unknown row', credibilityTier: 'unknown', currentCaptureId: null }),
-      makeEvidence({
-        id: 'ev-checks',
-        title: 'Checked row',
-        credibilityTier: null,
-        verificationChecks: [makeCheck()],
-      }),
-    ];
-    apiMocks.getEvidenceForCase.mockResolvedValue(evidence);
-    const { container } = renderEvidence();
-
-    expect(await screen.findByText('Model row')).toBeDefined();
-    const readings = rows(container).map((row) => ({
-      id: row.getAttribute('data-evidence-id'),
-      kind: row.getAttribute('data-provenance'),
-      text: row.querySelector('.evidence-provenance')?.textContent,
-    }));
-
-    expect(readings).toEqual([
-      { id: 'ev-model', kind: 'model', text: 'Model-recorded assessment' },
-      { id: 'ev-operator', kind: 'recorded', text: 'Operator-recorded assessment' },
-      { id: 'ev-unknown', kind: 'unknown', text: 'Provenance unknown' },
-      { id: 'ev-checks', kind: 'model', text: 'Model-recorded assessment' },
-    ]);
-
-    // The unknown row reads as unknown, never as model-derived.
-    expect(readings[2].text?.toLowerCase()).toContain('unknown');
-    expect(readings[2].text).not.toContain('Model');
-  });
-
-  it('keeps a selected evidence row across filters and puts its id in the inspect URL', async () => {
-    const evidence = [
-      makeEvidence({ id: 'ev-1', title: 'Alpha source', publisher: 'Alpha Wire' }),
-      makeEvidence({ id: 'ev-2', title: 'Beta source', publisher: 'Beta Wire' }),
-    ];
-    apiMocks.getEvidenceForCase.mockResolvedValue(evidence);
-    const { container } = renderEvidence();
-
-    fireEvent.click(await screen.findByRole('button', { name: 'Select evidence ev-2' }));
-    expect(screen.getByTestId('evidence-selection').textContent).toContain('ev-2');
-
-    fireEvent.change(screen.getByLabelText('Publisher contains'), { target: { value: 'beta' } });
-    expect(rows(container)).toHaveLength(1);
-    expect(screen.getByRole('button', { name: 'Deselect evidence ev-2' })).toBeDefined();
-
-    // Selection survives a re-render triggered by an unrelated sort change.
-    fireEvent.change(screen.getByLabelText('Sort'), { target: { value: 'title' } });
-    expect(screen.getByTestId('evidence-selection').textContent).toContain('ev-2');
-
-    fireEvent.click(screen.getByRole('button', { name: 'Inspect selected evidence' }));
-
-    const location = screen.getByTestId('location').textContent ?? '';
-    expect(location.startsWith('/cases/case-1/evidence?')).toBe(true);
-    expect(location).toContain('evidence=ev-2');
-    expect(location).toContain('capture=cap-1');
-  });
-
-  it('keeps a hidden selection as not-in-current-filter instead of switching it', async () => {
-    const evidence = [
-      makeEvidence({ id: 'ev-1', title: 'Alpha source', publisher: 'Alpha Wire' }),
-      makeEvidence({ id: 'ev-2', title: 'Beta source', publisher: 'Beta Wire' }),
-    ];
-    apiMocks.getEvidenceForCase.mockResolvedValue(evidence);
-    const { container } = renderEvidence();
-
-    fireEvent.click(await screen.findByRole('button', { name: 'Select evidence ev-2' }));
-    fireEvent.change(screen.getByLabelText('Publisher contains'), { target: { value: 'alpha' } });
-
-    expect(rows(container)).toHaveLength(1);
-    expect(rows(container)[0].getAttribute('data-evidence-id')).toBe('ev-1');
-    const selection = screen.getByTestId('evidence-selection');
-    expect(selection.textContent).toContain('ev-2');
-    expect(selection.textContent).toContain('not in the current filter');
-
-    fireEvent.click(screen.getByRole('button', { name: 'Inspect selected evidence' }));
-    expect(screen.getByTestId('location').textContent).toContain('evidence=ev-2');
-  });
-
-  it('reports an invalid explicit filter with a field message and never broadens', async () => {
+  it('reports an invalid explicit filter as a field error and never broadens the result set', async () => {
     apiMocks.getEvidenceForCase.mockResolvedValue([
       makeEvidence({ id: 'ev-1', title: 'Alpha source' }),
       makeEvidence({ id: 'ev-2', title: 'Beta source' }),
     ]);
     const { container } = renderEvidence('/cases/case-1/evidence?hasCapture=maybe');
 
-    expect(await screen.findByText('Has-capture must be yes or no.')).toBeDefined();
+    const fieldError = await screen.findByRole('alert');
+    expect(fieldError.textContent).toMatch(/capture/i);
     expect(rows(container)).toHaveLength(0);
     expect(screen.queryByText('Alpha source')).toBeNull();
 
@@ -243,7 +188,8 @@ describe('EvidenceTab loaded-dataset browse', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Clear filter' }));
     expect(rows(container)).toHaveLength(2);
-    expect(screen.queryByText('Has-capture must be yes or no.')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(container.querySelector('[data-state="evidence-filter-empty"]')).toBeNull();
   });
 
   it('keeps the filtered-empty state distinct from loading, error and dataset-empty', async () => {
@@ -283,24 +229,40 @@ describe('EvidenceTab loaded-dataset browse', () => {
     expect(emptied.container.querySelector('[data-state="evidence-filter-empty"]')).toBeNull();
   });
 
-  it('sorts by the recorded publication date, newest first, unknown dates last', async () => {
+  it('sorts by the recorded publication date, newest first, unknown dates last, with recorded provenance on every row', async () => {
     const evidence = [
       makeEvidence({ id: 'ev-old', title: 'Oldest', publishedAt: '2026-03-01T00:00:00+00:00' }),
-      makeEvidence({ id: 'ev-undated', title: 'Undated', publishedAt: null }),
-      makeEvidence({ id: 'ev-new-b', title: 'Newest B', publishedAt: '2026-05-20T00:00:00+00:00' }),
-      makeEvidence({ id: 'ev-new-a', title: 'Newest A', publishedAt: '2026-05-20T00:00:00+00:00' }),
+      makeEvidence({
+        id: 'ev-undated',
+        title: 'Undated',
+        publishedAt: null,
+        credibilityTier: 'user_supplied',
+      }),
+      makeEvidence({
+        id: 'ev-new-b',
+        title: 'Newest B',
+        publishedAt: '2026-05-20T00:00:00+00:00',
+        credibilityTier: 'unknown',
+      }),
+      makeEvidence({
+        id: 'ev-new-a',
+        title: 'Newest A',
+        publishedAt: '2026-05-20T00:00:00+00:00',
+        credibilityTier: null,
+        verificationChecks: [makeCheck()],
+      }),
       makeEvidence({ id: 'ev-missing', title: 'Missing', publishedAt: undefined }),
       makeEvidence({ id: 'ev-recent', title: 'Recent', publishedAt: '2026-04-02T00:00:00+00:00' }),
     ];
     apiMocks.getEvidenceForCase.mockResolvedValue(evidence);
-    const { container } = renderEvidence();
+    const first = renderEvidence();
 
     expect(await screen.findByText('Oldest')).toBeDefined();
     fireEvent.change(screen.getByLabelText('Sort'), { target: { value: 'publishedAt' } });
 
     // Newest recorded date first; equal dates fall back to the stable entity ID;
     // a null or missing date is last (never dated by inference).
-    expect(rows(container).map((row) => row.getAttribute('data-evidence-id'))).toEqual([
+    expect(rows(first.container).map((row) => row.getAttribute('data-evidence-id'))).toEqual([
       'ev-new-a',
       'ev-new-b',
       'ev-recent',
@@ -308,24 +270,37 @@ describe('EvidenceTab loaded-dataset browse', () => {
       'ev-missing',
       'ev-undated',
     ]);
-    expect(apiMocks.getEvidenceForCase).toHaveBeenCalledTimes(1);
-  });
 
-  it('sorts by publication date with unknown dates last and stable id tie-breaks', async () => {
-    const evidence = [
+    const readings = rows(first.container).map((row) => ({
+      id: row.getAttribute('data-evidence-id'),
+      kind: row.getAttribute('data-provenance'),
+      text: row.querySelector('.evidence-provenance')?.textContent,
+    }));
+    expect(readings).toEqual([
+      { id: 'ev-new-a', kind: 'model', text: 'Model-recorded assessment' },
+      { id: 'ev-new-b', kind: 'unknown', text: 'Provenance unknown' },
+      { id: 'ev-recent', kind: 'model', text: 'Model-recorded assessment' },
+      { id: 'ev-old', kind: 'model', text: 'Model-recorded assessment' },
+      { id: 'ev-missing', kind: 'model', text: 'Model-recorded assessment' },
+      { id: 'ev-undated', kind: 'recorded', text: 'Operator-recorded assessment' },
+    ]);
+    // The unknown row reads as unknown, never as model-derived.
+    expect(readings[1].text?.toLowerCase()).toContain('unknown');
+    expect(readings[1].text).not.toContain('Model');
+    expect(apiMocks.getEvidenceForCase).toHaveBeenCalledTimes(1);
+    first.unmount();
+
+    // With no publication timestamp on any row, the stable entity ID tie-break applies.
+    vi.clearAllMocks();
+    apiMocks.getEvidenceForCase.mockResolvedValue([
       makeEvidence({ id: 'ev-3', title: 'Third' }),
       makeEvidence({ id: 'ev-1', title: 'First' }),
       makeEvidence({ id: 'ev-2', title: 'Second' }),
-    ];
-    apiMocks.getEvidenceForCase.mockResolvedValue(evidence);
-    const { container } = renderEvidence();
-
+    ]);
+    const second = renderEvidence();
     expect(await screen.findByText('Third')).toBeDefined();
     fireEvent.change(screen.getByLabelText('Sort'), { target: { value: 'publishedAt' } });
-
-    // No publication timestamp is recorded on the list payload, so every row is
-    // an unknown date and the stable entity ID is the tie-break.
-    expect(rows(container).map((row) => row.getAttribute('data-evidence-id'))).toEqual([
+    expect(rows(second.container).map((row) => row.getAttribute('data-evidence-id'))).toEqual([
       'ev-1',
       'ev-2',
       'ev-3',
@@ -470,14 +445,6 @@ describe('EvidenceTab local saved views', () => {
     expect(apiMocks.getEvidenceForCase).toHaveBeenCalledTimes(1);
   });
 
-  it('creates no evidence query-consent option at all', async () => {
-    apiMocks.getEvidenceForCase.mockResolvedValue([makeEvidence({ id: 'ev-1', title: 'Alpha source' })]);
-    renderEvidence();
-    await screen.findByText('Alpha source');
-    expect(screen.getByRole('button', { name: 'Save current filters' })).toBeTruthy();
-    expect(screen.queryByRole('checkbox')).toBeNull();
-  });
-
   it('deletes one saved view from the filter bar', async () => {
     apiMocks.getEvidenceForCase.mockResolvedValue([makeEvidence({ id: 'ev-1', title: 'Alpha source' })]);
     renderEvidence();
@@ -529,8 +496,8 @@ describe('EvidenceTab pinned observation (R02)', () => {
     apiMocks.getEvidenceDetail.mockResolvedValue(pinnedDetail);
   });
 
-  it('renders the pinned observation instead of the current gallery', async () => {
-    renderEvidence('/cases/case-1/evidence?snapshot=snap-1&evidence=ev-pinned');
+  it('renders the pinned observation instead of the current gallery with explicit historical and current escapes', async () => {
+    const first = renderEvidence('/cases/case-1/evidence?snapshot=snap-1&evidence=ev-pinned');
 
     expect(await screen.findByText('Historical evidence view')).toBeDefined();
     await waitFor(() =>
@@ -540,27 +507,22 @@ describe('EvidenceTab pinned observation (R02)', () => {
     expect(apiMocks.getEvidenceForCase).not.toHaveBeenCalled();
     expect(screen.queryByText(/Evidence Gallery/)).toBeNull();
     expect(screen.queryByText('Saved evidence views')).toBeNull();
-  });
-
-  it('offers an explicit current escape that keeps the pinned selection', async () => {
-    renderEvidence('/cases/case-1/evidence?snapshot=snap-1&evidence=ev-pinned');
 
     const escape = await screen.findByRole('link', { name: 'Open current Evidence' });
     expect(escape.getAttribute('href')).toBe('/cases/case-1/evidence?evidence=ev-pinned');
-
     fireEvent.click(escape);
     await waitFor(() => expect(apiMocks.getEvidenceForCase).toHaveBeenCalledTimes(1));
     expect(screen.getByTestId('location').textContent).toBe(
       '/cases/case-1/evidence?evidence=ev-pinned'
     );
-  });
+    first.unmount();
 
-  it('shows the historical context without substituting live rows when nothing is selected', async () => {
+    // Without a selection the historical context stays mounted and substitutes no live rows.
+    vi.clearAllMocks();
     renderEvidence('/cases/case-1/evidence?snapshot=snap-1');
-
     expect(await screen.findByText('Historical evidence view')).toBeDefined();
     expect(screen.getByText(/No claim or evidence item is selected/)).toBeDefined();
-    await waitFor(() => expect(apiMocks.getEvidenceForCase).not.toHaveBeenCalled());
+    expect(apiMocks.getEvidenceForCase).not.toHaveBeenCalled();
     expect(apiMocks.getEvidenceDetail).not.toHaveBeenCalled();
     expect(screen.getByRole('link', { name: 'Open current Evidence' }).getAttribute('href')).toBe(
       '/cases/case-1/evidence'

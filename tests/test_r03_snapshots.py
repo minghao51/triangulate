@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select, text
+from sqlalchemy import create_engine, event, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -26,6 +27,8 @@ from src.storage import (
     InvestigationRunStatus,
     InvestigationRunTrigger,
     TopicCase,
+    VerificationStatus,
+    get_database,
     init_database,
 )
 
@@ -242,25 +245,75 @@ async def test_first_snapshot_is_initial_and_report_is_run_specific(
 async def test_successful_finalization_composes_under_a_read_transaction(
     monkeypatch, tmp_path
 ):
-    """The production path must open the explicit read transaction, not just the
-    helper in isolation."""
-    from src.cases import service as service_module
-
+    """A commit landing mid-composition is not partially observed by the snapshot."""
     service = make_service(tmp_path)
     install_fakes(monkeypatch, service)
-    calls: list[object] = []
-    real = service_module.begin_read_transaction
-
-    def spy(session):
-        calls.append(session)
-        return real(session)
-
-    monkeypatch.setattr(service_module, "begin_read_transaction", spy)
-
     case = await run_full(service, tmp_path)
 
-    assert calls, "snapshot composition must open a read transaction"
-    assert len(snapshots(tmp_path, case.id)) == 1
+    db_path = tmp_path / "triangulate.db"
+    with sqlite3.connect(db_path) as connection:
+        assert connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+
+    engine = get_database().engine
+    write_engine = create_engine(f"sqlite:///{db_path}")
+    concurrent_claim_text = "Concurrent mid-composition claim"
+    state = {"armed": False, "committed": False}
+
+    def before_cursor_execute(
+        conn, cursor, statement, parameters, context, executemany
+    ):
+        if statement.strip().upper() == "BEGIN":
+            state["armed"] = True
+
+    def after_cursor_execute(
+        conn, cursor, statement, parameters, context, executemany
+    ):
+        if not state["armed"] or state["committed"]:
+            return
+        if "FROM events" not in statement or "events.case_id" not in statement:
+            return
+        state["armed"] = False
+        with Session(write_engine) as write_session:
+            event_row = write_session.execute(
+                select(Event).where(Event.case_id == case.id).limit(1)
+            ).scalars().first()
+            assert event_row is not None
+            write_session.add(
+                Claim(
+                    id="claim-concurrent-mid-composition",
+                    event_id=event_row.id,
+                    claim_text=concurrent_claim_text,
+                    verification_status=VerificationStatus.ALLEGED,
+                )
+            )
+            write_session.commit()
+        state["committed"] = True
+
+    event.listen(engine, "before_cursor_execute", before_cursor_execute)
+    event.listen(engine, "after_cursor_execute", after_cursor_execute)
+    try:
+        second_case = await run_full(service, tmp_path, case.id)
+    finally:
+        event.remove(engine, "before_cursor_execute", before_cursor_execute)
+        event.remove(engine, "after_cursor_execute", after_cursor_execute)
+        write_engine.dispose()
+
+    assert state["committed"], "concurrent commit must land during composition"
+    second_run = runs(tmp_path, case.id)[1]
+    second_snapshot = snapshots(tmp_path, case.id)[1]
+    assert second_run.result_snapshot_id == second_snapshot.id
+    assert second_snapshot.payload_json["claims"]
+    assert all(
+        claim["text"] != concurrent_claim_text
+        for claim in second_snapshot.payload_json["claims"]
+    )
+    assert second_case.report_path
+
+    session = db_session(tmp_path)
+    try:
+        assert session.get(Claim, "claim-concurrent-mid-composition") is not None
+    finally:
+        session.close()
 
 
 @pytest.mark.asyncio

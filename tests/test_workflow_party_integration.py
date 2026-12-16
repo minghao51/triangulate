@@ -1,14 +1,15 @@
 """Tests for party classification integration in workflow."""
 
 import pytest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 from src.ai.workflow import AIWorkflow
 from src.ai.workflows.party_investigation_workflow import party_classifier_node
 
 
 @pytest.mark.asyncio
-async def test_workflow_classifies_parties():
+async def test_workflow_classifies_parties(monkeypatch):
     """Workflow includes party classification after collection."""
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
     config = {"llm": {"model": "gpt-4"}}
     workflow = AIWorkflow(config)
 
@@ -50,30 +51,25 @@ async def test_workflow_classifies_parties():
         ]
     }
 
-    with patch("src.ai.baseline_workflow.collect_claims", new=AsyncMock(return_value=claims)):
-        with patch(
-            "src.ai.baseline_workflow.classify_parties", new=AsyncMock(return_value=party_data)
-        ):
-            with patch(
-                "src.ai.baseline_workflow.cluster_claims",
-                new=AsyncMock(return_value={"clusters": {"0": claims}}),
-            ):
-                with patch(
-                    "src.ai.baseline_workflow.narrate_cluster",
-                    new=AsyncMock(
-                        return_value={
-                            "stance_summary": "Test",
-                            "key_themes": [],
-                            "main_entities": ["US", "Iran"],
-                        }
-                    ),
-                ):
-                    result = await workflow.process_article(article)
+    monkeypatch.setattr(
+        "src.ai.baseline_workflow.collect_claims",
+        AsyncMock(return_value=claims),
+    )
+    monkeypatch.setattr(
+        "src.ai.baseline_workflow.classify_parties",
+        AsyncMock(return_value=party_data),
+    )
+    result = await workflow.process_article(article)
 
-    # Should have party information in result
-    assert "parties" in result
-    assert len(result["parties"]) == 2
-    assert any("party_name" in c for c in result.get("claims", []))
+    assert result is not None
+    assert {party["canonical_name"] for party in result["parties"]} == {
+        "United States",
+        "Iran",
+    }
+    assert {claim["claim"]: claim["party_name"] for claim in result["claims"]} == {
+        "Test 1": "United States",
+        "Test 2": "Iran",
+    }
 
 
 @pytest.mark.asyncio

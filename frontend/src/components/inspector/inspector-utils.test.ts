@@ -14,11 +14,9 @@ import {
  * can never be off by the number of surrogate pairs it contains.
  */
 describe('codePointSlice', () => {
-  it('slices a BMP window by code points', () => {
+  it('slices BMP and astral characters as single code points', () => {
     expect(codePointSlice('abcdefgh', 2, 3)).toBe('cde');
-  });
 
-  it('slices astral characters as single code points', () => {
     // 😀 is one code point but two UTF-16 code units.
     const text = 'a😀b🧪c';
     expect(codePointLength(text)).toBe(5);
@@ -26,14 +24,12 @@ describe('codePointSlice', () => {
     expect(codePointSlice(text, 1, 3)).toBe('😀b🧪');
     // A UTF-16 slice with the same indexes would split the surrogate pair.
     expect(text.slice(1, 2)).not.toBe('😀');
-  });
 
-  it('slices Deseret letters (surrogate pairs) without splitting them', () => {
     // U+10400 and U+10401 are astral letters, one code point each.
-    const text = 'x\u{10400}\u{10401}y';
-    expect(codePointLength(text)).toBe(4);
-    expect(codePointSlice(text, 1, 2)).toBe('\u{10400}\u{10401}');
-    expect(Array.from(codePointSlice(text, 1, 2))).toHaveLength(2);
+    const deseret = 'x\u{10400}\u{10401}y';
+    expect(codePointLength(deseret)).toBe(4);
+    expect(codePointSlice(deseret, 1, 2)).toBe('\u{10400}\u{10401}');
+    expect(Array.from(codePointSlice(deseret, 1, 2))).toHaveLength(2);
   });
 
   it('counts a combining mark as its own code point, like Python', () => {
@@ -49,21 +45,19 @@ describe('codePointSlice', () => {
     expect(codePointSlice(text, 1, 1)).toBe('\u0301');
   });
 
-  it('returns a slice whose code-point length equals the requested length', () => {
-    // Five code points; a three-code-point window from index 1 leaves four.
-    const text = '😀😀😀東😀';
-    for (const length of [1, 2, 3, 4]) {
-      const window = codePointSlice(text, 1, length);
-      expect(Array.from(window)).toHaveLength(length);
-    }
-  });
-
   it('clamps at the end of the text and rejects non-positive lengths', () => {
     expect(codePointSlice('abc', 2, 5)).toBe('c');
     expect(codePointSlice('abc', 5, 2)).toBe('');
     expect(codePointSlice('abc', 0, 0)).toBe('');
     expect(codePointSlice('abc', 0, -1)).toBe('');
     expect(codePointSlice('abc', -3, 2)).toBe('ab');
+
+    // Five code points; a three-code-point window from index 1 leaves four.
+    const text = '😀😀😀東😀';
+    for (const length of [1, 2, 3, 4]) {
+      const window = codePointSlice(text, 1, length);
+      expect(Array.from(window)).toHaveLength(length);
+    }
   });
 
   it('never normalises: NFKC- and case-different text does not match offsets', () => {
@@ -111,7 +105,7 @@ describe('splitHighlight', () => {
 });
 
 describe('resolveInspectorDiagnostic', () => {
-  it('maps each recorded status to its own stable attribute', () => {
+  it('maps each recorded status to its own stable attribute and distinct text', () => {
     expect(resolveInspectorDiagnostic('exact', 'quote').attribute).toBe(
       'inspector-exact'
     );
@@ -130,22 +124,11 @@ describe('resolveInspectorDiagnostic', () => {
     expect(resolveInspectorDiagnostic('legacy_unknown', 'q').attribute).toBe(
       'inspector-legacy'
     );
-  });
 
-  it('treats missing or unrecognised statuses as legacy, never as a match', () => {
-    for (const status of [undefined, null, '', 'something_else']) {
-      const diagnostic = resolveInspectorDiagnostic(status, 'quote');
-      expect(diagnostic.state).toBe('legacy');
-      expect(diagnostic.attribute).toBe('inspector-legacy');
-    }
-  });
-
-  it('does not claim an exact match without a recorded quotation', () => {
+    // An exact diagnostic without a recorded quotation is never an exact match.
     expect(resolveInspectorDiagnostic('exact', null).state).toBe('legacy');
     expect(resolveInspectorDiagnostic('exact', '').state).toBe('legacy');
-  });
 
-  it('gives every state distinct, non-empty text', () => {
     const diagnostics = [
       resolveInspectorDiagnostic('exact', 'q'),
       resolveInspectorDiagnostic('not_provided', null),
@@ -163,4 +146,13 @@ describe('resolveInspectorDiagnostic', () => {
       expect(diagnostic.message.trim()).not.toBe('');
     }
   });
+
+  it('treats missing or unrecognised statuses as legacy, never as a match', () => {
+    for (const status of [undefined, null, '', 'something_else']) {
+      const diagnostic = resolveInspectorDiagnostic(status, 'quote');
+      expect(diagnostic.state).toBe('legacy');
+      expect(diagnostic.attribute).toBe('inspector-legacy');
+    }
+  });
+
 });

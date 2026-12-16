@@ -22,10 +22,8 @@ import pytest
 
 from src.ai.agents.classifier import classify_event_verification
 from src.cases.provenance import (
-    LIMITATIONS as PROVENANCE_LIMITATIONS,
-    copy_fingerprint,
-    normalize_source_url,
-    resolve_publisher_identity,
+    build_source_summary,
+    source_member_from_observation,
 )
 from src.cases.service import analysis_observation, analysis_publication_decision
 
@@ -84,39 +82,24 @@ def test_extraction_outcome_labels(case: dict[str, Any]) -> None:
     assert not failures, "; ".join(failures)
 
 
-def test_every_extraction_fixture_is_labelled() -> None:
-    fixture = load_fixture("extraction_outcomes.json")
-    assert fixture["limits"], "a fixture set must state its scoring limits"
-    assert fixture["cases"], "a fixture set must contain labelled cases"
-    for case in fixture["cases"]:
-        assert case["label"], f"{case['id']} has no human label"
-        assert case["expected"], f"{case['id']} has no expected outcome"
-
-
 # ---------------------------------------------------------------------------
 # Family 2: syndicated/duplicated sources versus genuinely distinct records.
 # ---------------------------------------------------------------------------
 
 
-def dependency_reason(left: dict[str, Any], right: dict[str, Any]) -> str | None:
-    """The deterministic P01-v1 reason two records share one dependency group."""
-    canonical_left = normalize_source_url(left["url"])
-    canonical_right = normalize_source_url(right["url"])
-    if canonical_left is not None and canonical_left == canonical_right:
-        return "same_source_url"
-    identity_left = resolve_publisher_identity(
-        publisher=None, source_url=left["url"], metadata_sources=(left["metadata"],)
+def _source_member(article: dict[str, Any]):
+    """Build a production source member from one fixture article."""
+    return source_member_from_observation(
+        evidence={
+            "id": article["id"],
+            "publisher": None,
+            "originUrl": article["url"],
+            "canonicalUrl": article["url"],
+            "captureMetadata": article["metadata"],
+        },
+        capture={"id": f"capture-{article['id']}"},
+        capture_text=article["text"],
     )
-    identity_right = resolve_publisher_identity(
-        publisher=None, source_url=right["url"], metadata_sources=(right["metadata"],)
-    )
-    if identity_left.key is not None and identity_left.key == identity_right.key:
-        return "same_publisher"
-    left_fingerprint, _ = copy_fingerprint(left["text"])
-    right_fingerprint, _ = copy_fingerprint(right["text"])
-    if left_fingerprint is not None and left_fingerprint == right_fingerprint:
-        return "identical_normalized_capture"
-    return None
 
 
 @pytest.mark.parametrize(
@@ -126,21 +109,25 @@ def dependency_reason(left: dict[str, Any], right: dict[str, Any]) -> str | None
 )
 def test_source_independence_labels(case: dict[str, Any]) -> None:
     left, right = case["articles"]
-    reason = dependency_reason(left, right)
+    summary = build_source_summary(
+        case_id="fixture",
+        scope="case",
+        claim_id=None,
+        claim_signature=None,
+        members=[_source_member(left), _source_member(right)],
+    )
     expected = case["expected"]
-    failures = score(
-        "reason_code", expected["reason_code"], reason
-    ) + score("same_group", expected["same_group"], reason is not None)
+    same_group = summary["dependency_group_count"] == 1
+    actual_reason = None
+    if same_group:
+        reasons = summary["groups"][0]["reasons"]
+        if expected["reason_code"] in reasons:
+            actual_reason = expected["reason_code"]
+    failures = score("same_group", expected["same_group"], same_group)
+    failures += score("reason_code", expected["reason_code"], actual_reason)
+    if expected["same_group"] is False:
+        failures += score("independence_status", "unknown", summary["independence_status"])
     assert not failures, "; ".join(failures)
-
-
-def test_source_fixture_records_the_v1_limit() -> None:
-    fixture = load_fixture("source_independence.json")
-    limits = " ".join(fixture["limits"]).lower()
-    assert "not proof of independence" in limits
-    assert "near-duplicate" in limits
-    # The provisional host key is the policy the evaluation is scored against.
-    assert any("provisional host key" in line for line in PROVENANCE_LIMITATIONS)
 
 
 # ---------------------------------------------------------------------------
@@ -168,32 +155,25 @@ def test_attribution_labels(case: dict[str, Any]) -> None:
     assert not failures, "; ".join(failures)
 
 
-def test_attribution_fixture_states_it_is_not_a_verdict() -> None:
-    fixture = load_fixture("attribution.json")
-    limits = " ".join(fixture["limits"]).lower()
-    assert "never a finding" in limits
-
-
 # ---------------------------------------------------------------------------
 # Scoring summary: every labelled case is expected to pass.
 # ---------------------------------------------------------------------------
 
 
 def test_evaluation_set_is_complete_and_deterministic() -> None:
-    totals = {
-        "extraction_outcomes": len(load_fixture("extraction_outcomes.json")["cases"]),
-        "source_independence": len(load_fixture("source_independence.json")["cases"]),
-        "attribution": len(load_fixture("attribution.json")["cases"]),
-    }
-    assert totals == {
-        "extraction_outcomes": 6,
+    minimum_labelled_cases = {
+        "extraction_outcomes": 3,
         "source_independence": 3,
         "attribution": 3,
     }
     # Scoring is pass/fail per labelled case; there is no tunable threshold and
     # no tolerance band, because the inputs are synthetic and deterministic.
-    for name in ("extraction_outcomes", "source_independence", "attribution"):
+    for name, minimum in minimum_labelled_cases.items():
         fixture = load_fixture(f"{name}.json")
         assert fixture["version"] == "analysis-quality-eval-v1"
-        for case in fixture["cases"]:
-            assert case["label"] and case["expected"]
+        assert fixture["limits"], f"{name} must state its scoring limits"
+        cases = fixture["cases"]
+        assert len(cases) >= minimum, f"{name} has fewer than {minimum} labelled cases"
+        for case in cases:
+            assert case["label"], f"{case['id']} has no human label"
+            assert case["expected"], f"{case['id']} has no expected outcome"

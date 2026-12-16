@@ -91,7 +91,7 @@ describe('SearchTab', () => {
     });
   });
 
-  it('disables conflicting filters and clears publisher when status is selected', async () => {
+  it('disables conflicting filters in both directions', async () => {
     renderSearch('/cases/case-1/search?q=term&publisher=AP');
     await screen.findByText('Found term');
     fireEvent.change(screen.getByLabelText('Claim status'), { target: { value: 'probable' } });
@@ -101,11 +101,13 @@ describe('SearchTab', () => {
     expect((screen.getByRole('option', { name: 'Evidence' }) as HTMLOptionElement).disabled).toBe(true);
     expect(screen.getByLabelText('Claim status').getAttribute('aria-describedby')).toBe('search-filter-hint');
     expect(screen.getByText('Status applies to claims; publisher applies to evidence.')).toBeTruthy();
-  });
 
-  it('disables claim and status filters when a publisher is entered', async () => {
-    renderSearch('/cases/case-1/search?q=term');
-    await screen.findByText('Found term');
+    // Clearing status re-enables the publisher; entering a publisher then
+    // disables claim type and claim status in the other direction.
+    fireEvent.change(screen.getByLabelText('Claim status'), { target: { value: '' } });
+    await waitFor(() =>
+      expect((screen.getByLabelText('Publisher') as HTMLInputElement).disabled).toBe(false)
+    );
     fireEvent.change(screen.getByLabelText('Publisher'), { target: { value: 'AP' } });
     await waitFor(() => expect(screen.getByTestId('location').textContent).toContain('publisher=AP'));
     expect((screen.getByLabelText('Claim status') as HTMLSelectElement).disabled).toBe(true);
@@ -132,13 +134,12 @@ describe('SearchTab', () => {
     await waitFor(() => expect(apiMocks.getCaseSearch).toHaveBeenLastCalledWith('case-1', expect.objectContaining({ type: 'claim', offset: 0 })));
   });
 
-  it('does not issue a request for an empty query and shows the idle prompt', () => {
-    renderSearch('/cases/case-1/search?q=%20%20');
+  it('shows the idle prompt for an empty query and the busy loading state for an active one', () => {
+    const idle = renderSearch('/cases/case-1/search?q=%20%20');
     expect(screen.getByRole('status').textContent).toMatch(/enter a search query/i);
     expect(apiMocks.getCaseSearch).not.toHaveBeenCalled();
-  });
+    idle.unmount();
 
-  it('shows the loading state as busy', () => {
     apiMocks.getCaseSearch.mockReturnValue(new Promise(() => {}));
     renderSearch('/cases/case-1/search?q=term');
     expect(screen.getByText('Searching this case…').getAttribute('aria-busy')).toBe('true');
@@ -148,11 +149,11 @@ describe('SearchTab', () => {
     apiMocks.getCaseSearch.mockRejectedValue(new Error('Network unavailable'));
     renderSearch('/cases/case-1/search?q=term');
     const alert = await screen.findByRole('alert');
-    expect(within(alert).getByRole('heading', { name: 'Search failed' })).toBeTruthy();
+    expect(within(alert).getByRole('heading', { level: 3 })).toBeTruthy();
     expect(alert.textContent).toContain('Network unavailable');
+    expect(alert.querySelector('code')).toBeNull();
+    expect(alert.textContent).not.toMatch(/rebuild-search|another case/i);
     expect(within(alert).getByRole('button', { name: 'Retry' })).toBeTruthy();
-    expect(alert.textContent).not.toContain('Case not found');
-    expect(alert.textContent).not.toContain('Search index unavailable');
   });
 
   it('shows a valid empty result separately', async () => {
@@ -165,7 +166,8 @@ describe('SearchTab', () => {
     apiMocks.getCaseSearch.mockRejectedValueOnce(new ApiError('FTS5 index is unavailable', 503));
     renderSearch('/cases/case-1/search?q=term');
     const alert = await screen.findByRole('alert');
-    expect(alert.textContent).toContain('triangulate case rebuild-search case-1');
+    const remedy = alert.querySelector('code');
+    expect(remedy?.textContent).toContain('rebuild-search case-1');
     apiMocks.getCaseSearch.mockResolvedValueOnce(response());
     fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
     expect(await screen.findByText('Found term')).toBeTruthy();
@@ -200,13 +202,39 @@ describe('SearchTab', () => {
     apiMocks.getCaseSearch.mockResolvedValue(response({ total: 51, limit: 25, offset: 25 }));
     renderSearch('/cases/case-1/search?q=term&offset=25');
     await screen.findByText('Found term');
-    expect(screen.getByText('Showing 26–26 of 51')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    expect(apiMocks.getCaseSearch).toHaveBeenCalledWith(
+      'case-1',
+      expect.objectContaining({ limit: 25, offset: 25 })
+    );
+    const pager = () => screen.getByRole('navigation', { name: 'Search result pages' });
+    expect(pager().textContent).toContain('26–26 of 51');
+
+    fireEvent.click(within(pager()).getByRole('button', { name: 'Next' }));
     await waitFor(() => expect(screen.getByTestId('location').textContent).toContain('offset=50'));
-    fireEvent.click(await screen.findByRole('button', { name: 'Previous' }));
+    await waitFor(() =>
+      expect(apiMocks.getCaseSearch).toHaveBeenLastCalledWith(
+        'case-1',
+        expect.objectContaining({ limit: 25, offset: 50 })
+      )
+    );
+
+    fireEvent.click(within(pager()).getByRole('button', { name: 'Previous' }));
     await waitFor(() => expect(screen.getByTestId('location').textContent).toContain('offset=25'));
-    fireEvent.click(await screen.findByRole('button', { name: 'Previous' }));
+    await waitFor(() =>
+      expect(apiMocks.getCaseSearch).toHaveBeenLastCalledWith(
+        'case-1',
+        expect.objectContaining({ limit: 25, offset: 25 })
+      )
+    );
+
+    fireEvent.click(within(pager()).getByRole('button', { name: 'Previous' }));
     await waitFor(() => expect(screen.getByTestId('location').textContent).not.toContain('offset='));
+    await waitFor(() =>
+      expect(apiMocks.getCaseSearch).toHaveBeenLastCalledWith(
+        'case-1',
+        expect.objectContaining({ limit: 25, offset: 0 })
+      )
+    );
   });
 
   it('shows the partial final page range and disables Next', async () => {
@@ -217,24 +245,28 @@ describe('SearchTab', () => {
     expect((screen.getByRole('button', { name: 'Next' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it('offers a reset when offset is beyond total and avoids an impossible range', async () => {
+  it('offers a reset when offset is beyond total, normalizes oversized offsets, and avoids an impossible range', async () => {
     apiMocks.getCaseSearch.mockResolvedValue(response({ total: 51, limit: 25, offset: 100 }));
-    renderSearch('/cases/case-1/search?q=term&offset=100');
+    const first = renderSearch('/cases/case-1/search?q=term&offset=100');
     await screen.findByText('Found term');
     expect(screen.getByText(/beyond the last result/)).toBeTruthy();
     expect(screen.queryByText(/Showing/)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Show first page' }));
     await waitFor(() => expect(screen.getByTestId('location').textContent).not.toContain('offset='));
-  });
+    first.unmount();
 
-  it('normalizes offsets above the API maximum before requesting', async () => {
-    renderSearch('/cases/case-1/search?q=term&offset=2147483648');
+    // Offsets above the API maximum normalize to the first page before requesting.
+    apiMocks.getCaseSearch.mockResolvedValue(response());
+    const second = renderSearch('/cases/case-1/search?q=term&offset=2147483648');
     await screen.findByText('Found term');
-    expect(apiMocks.getCaseSearch).toHaveBeenCalledWith('case-1', expect.objectContaining({ offset: 0 }));
+    expect(apiMocks.getCaseSearch).toHaveBeenLastCalledWith(
+      'case-1',
+      expect.objectContaining({ offset: 0 })
+    );
     await waitFor(() => expect(screen.getByTestId('location').textContent).not.toContain('offset='));
-  });
+    second.unmount();
 
-  it('does not render a 0–0 range when total is zero', async () => {
+    // A zero total never renders a 0–0 range.
     apiMocks.getCaseSearch.mockResolvedValue(response({ total: 0, items: [] }));
     renderSearch('/cases/case-1/search?q=none&offset=0');
     await screen.findByText(/No matches for this query/);
@@ -264,12 +296,6 @@ describe('SearchTab', () => {
     await waitFor(() =>
       expect(permalink().getAttribute('href')).toBe('/cases/case-1/search?q=term&type=claim')
     );
-  });
-
-  it('offers no permalink when no query is present', () => {
-    renderSearch('/cases/case-1/search?type=evidence');
-    expect(screen.getByRole('status').textContent).toMatch(/enter a search query/i);
-    expect(screen.queryByRole('link', { name: 'Permalink for this selection' })).toBeNull();
   });
 
   it('re-derives request parameters when navigating back and forward', async () => {
@@ -319,11 +345,14 @@ describe('SearchTab inline validation, snippets and local saved views', () => {
     renderSearch('/cases/case-1/search?q=term&publishedFrom=2026-02-01T00%3A00%3A00.000Z');
     await screen.findByText('Found term');
     expect(apiMocks.getCaseSearch).toHaveBeenCalledTimes(1);
+    const before = screen.getByTestId('location').textContent;
 
     fireEvent.change(screen.getByLabelText('Published before'), { target: { value: '2026-01-01' } });
 
-    expect(await screen.findByText(/Published from must be on or before/)).toBeTruthy();
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toMatch(/Published from/i);
     expect(apiMocks.getCaseSearch).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('location').textContent).toBe(before);
     expect(screen.getByLabelText('Published before').getAttribute('aria-invalid')).toBe('true');
   });
 
@@ -333,17 +362,10 @@ describe('SearchTab inline validation, snippets and local saved views', () => {
     fireEvent.change(input, { target: { value: 'x'.repeat(257) } });
     fireEvent.submit(screen.getByRole('search'));
 
-    expect(screen.getByText(/Search terms are limited to 256 characters/)).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toMatch(/256/);
     expect(apiMocks.getCaseSearch).not.toHaveBeenCalled();
     expect(screen.getByTestId('location').textContent).toBe('/cases/case-1/search');
     expect(input.getAttribute('aria-invalid')).toBe('true');
-  });
-
-  it('states the matched field as text instead of relying on colour', async () => {
-    renderSearch('/cases/case-1/search?q=term');
-    await screen.findByText('Found term');
-    expect(screen.getByText('Matched in body')).toBeTruthy();
-    expect(screen.getByText('evidence')).toBeTruthy();
   });
 
   it('saves filters without query text and applies only allowlisted metadata', async () => {

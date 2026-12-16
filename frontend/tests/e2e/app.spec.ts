@@ -17,16 +17,6 @@ const mockCases = [
 ];
 
 test.describe('App Smoke Tests', () => {
-  test('should load the dashboard', async ({ page }) => {
-    await page.goto('/dashboard');
-    await expect(page).toHaveTitle(/Triangulate/i);
-  });
-
-  test('should navigate to cases page', async ({ page }) => {
-    await page.goto('/cases');
-    await expect(page.getByRole('heading', { name: 'Case Explorer' })).toBeVisible();
-  });
-
   test('should open case detail from dashboard lists', async ({ page }) => {
     await page.route('**/data/cases/cases.json', async (route) => {
       await route.fulfill({

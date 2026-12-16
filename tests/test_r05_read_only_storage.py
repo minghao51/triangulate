@@ -25,6 +25,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError
 
 import src.storage.database as storage_database
 from src.http.app import (
@@ -32,7 +33,14 @@ from src.http.app import (
     create_app,
 )
 from src.settings import DATABASE_PATH_ENV_VAR, resolve_database_path
-from src.storage import Base, CaseStatus, TopicCase, get_database, init_database
+from src.storage import (
+    Base,
+    CaseStatus,
+    TopicCase,
+    get_database,
+    init_database,
+    open_read_only_session,
+)
 
 app_module = importlib.import_module("src.http.app")
 
@@ -180,6 +188,39 @@ def test_empty_and_partial_schema_are_byte_identical_after_503(
     assert directory_entries(directory) == before_entries
 
 
+def test_open_read_only_session_refuses_writes(tmp_path: Path):
+    """The historical read session never commits or mutates its database."""
+    database_path = tmp_path / "read-only-session.sqlite3"
+    init_database(str(database_path))
+    before = fingerprint(database_path)
+
+    with open_read_only_session(database_path) as session:
+        session.add(
+            TopicCase(
+                id="case-ro-write",
+                query="Write attempt",
+                slug="read-only-write-attempt",
+                status=CaseStatus.REVIEW_READY,
+                metadata_json={},
+            )
+        )
+        with pytest.raises(OperationalError, match="readonly"):
+            session.commit()
+        session.rollback()
+
+    assert fingerprint(database_path) == before
+    connection = sqlite3.connect(database_path)
+    try:
+        assert (
+            connection.execute(
+                "SELECT COUNT(*) FROM topic_cases WHERE id = ?", ("case-ro-write",)
+            ).fetchone()[0]
+            == 0
+        )
+    finally:
+        connection.close()
+
+
 def test_bootstrapped_disposable_db_keeps_results_and_scoped_misses(
     tmp_path: Path, monkeypatch
 ):
@@ -277,7 +318,7 @@ def test_read_only_open_handles_spaces_and_special_characters(tmp_path: Path):
     assert response.json() == {"detail": "Artifact not found for this case and run"}
 
 
-def test_resolve_precedence_matches_documented_selection(monkeypatch, tmp_path):
+def test_database_path_precedence_and_create_app_capture(monkeypatch, tmp_path):
     monkeypatch.delenv(DATABASE_PATH_ENV_VAR, raising=False)
     assert resolve_database_path(cwd=tmp_path) == tmp_path / "triangulate.db"
 
@@ -296,12 +337,7 @@ def test_resolve_precedence_matches_documented_selection(monkeypatch, tmp_path):
     with pytest.raises(ValueError):
         resolve_database_path("bad\x00path", cwd=tmp_path)
 
-
-def test_create_app_captures_config_then_env_then_default(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
-    env_path = tmp_path / "env" / "e.sqlite3"
-    monkeypatch.setenv(DATABASE_PATH_ENV_VAR, str(env_path))
-
     assert create_app().state.database_path == env_path
 
     (tmp_path / "config.toml").write_text(

@@ -30,7 +30,7 @@ import { ApiError } from './api-error';
 
 export { ApiError, isNotFound, isUnprocessable } from './api-error';
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? '';
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/+$/, '');
 const USE_STATIC_DATA = !API_BASE_URL || API_BASE_URL === '';
 
 // Static fixtures are a development convenience, not a claim that no backend is
@@ -103,6 +103,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       // Non-JSON error bodies keep their raw text.
     }
     throw new ApiError(detail || `Request failed with status ${response.status}`, response.status);
+  }
+
+  // A successful 204/empty response has no JSON body to parse.
+  if (response.status === 204) {
+    return undefined as T;
   }
 
   return response.json() as Promise<T>;

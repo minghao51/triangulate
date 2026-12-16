@@ -3,7 +3,6 @@ import {
   CASE_ID,
   RUN_READY,
   assertNoForeignNetwork,
-  completeAnalysis,
   degradedAnalysis,
   installApiMock,
   reportPending,
@@ -120,43 +119,86 @@ test('degraded analysis is disclosed prominently with carried-forward claims', a
   assertNoForeignNetwork(session, 'A06 degraded disclosure');
 });
 
-test('a legacy report keeps an unknown generating identity', async ({ page }) => {
-  const session = await installApiMock(page, {
-    overrides: {
-      report: {
-        body: {
-          status: 'generated',
-          markdownPath: 'topic_report.md',
-          markdownContent: '# Synthetic legacy report\n\nA stored paragraph.\n',
-          manifestPath: null,
-          generatingRunId: null,
-          publishedAt: null,
-          analysis: null,
-        },
+test('legacy, pre-A06 and unstored reports keep an unknown identity', async ({ page }) => {
+  const scenarios: {
+    label: string;
+    body: Record<string, unknown>;
+    verify: () => Promise<void>;
+  }[] = [
+    {
+      label: 'legacy explicit-null report',
+      body: {
+        status: 'generated',
+        markdownPath: 'topic_report.md',
+        markdownContent: '# Synthetic legacy report\n\nA stored paragraph.\n',
+        manifestPath: null,
+        generatingRunId: null,
+        publishedAt: null,
+        analysis: null,
+      },
+      verify: async () => {
+        await expect(page.getByTestId('report-generating-run')).toContainText(
+          'unknown (legacy record)'
+        );
+        await expect(page.getByTestId('report-published-at')).toContainText('not recorded');
+        await expect(page.getByTestId('report-analysis-unknown')).toBeVisible();
+        // No proven publication time means no run can be called newer.
+        await expect(page.getByTestId('report-newer-run-notice')).toHaveCount(0);
       },
     },
-  });
+    {
+      label: 'pre-A06 report payload with absent provenance keys',
+      body: {
+        status: 'generated',
+        markdownPath: 'topic_report.md',
+        markdownContent: '# Synthetic report\n\nA stored paragraph.\n',
+        manifestPath: 'manifest.json',
+      },
+      verify: async () => {
+        await expect(page.getByTestId('report-generating-run')).toContainText(
+          'unknown (legacy record)'
+        );
+        await expect(page.getByTestId('report-analysis')).toHaveCount(0);
+        await expect(page.getByTestId('report-analysis-unknown')).toBeVisible();
+      },
+    },
+    {
+      label: 'case with no stored report',
+      body: reportPending() as unknown as Record<string, unknown>,
+      verify: async () => {
+        await expect(page.getByTestId('report-state-not-generated')).toBeVisible();
+        await expect(page.getByTestId('report-analysis')).toHaveCount(0);
+        await expect(page.getByTestId('report-newer-run-notice')).toHaveCount(0);
+      },
+    },
+  ];
+  const overrides = { report: { body: scenarios[0].body } };
+  const session = await installApiMock(page, { overrides });
 
-  await page.goto(`/cases/${CASE_ID}/report`);
-  await expect(page.getByTestId('report-content')).toBeVisible();
+  for (const scenario of scenarios) {
+    overrides.report.body = scenario.body;
+    await page.goto(`/cases/${CASE_ID}/report`);
+    await scenario.verify();
+  }
 
-  await expect(page.getByTestId('report-generating-run')).toContainText('unknown (legacy record)');
-  await expect(page.getByTestId('report-published-at')).toContainText('not recorded');
-  await expect(page.getByTestId('report-analysis-unknown')).toBeVisible();
-  // No proven publication time means no run can be called newer.
-  await expect(page.getByTestId('report-newer-run-notice')).toHaveCount(0);
   expect(session.foreign).toEqual([]);
   assertNoForeignNetwork(session, 'A06 legacy identity');
 });
 
-test('a newer failed attempt is announced without replacing the stored report', async ({
+test('only a newer failed attempt is announced and the stored report is unchanged', async ({
   page,
 }) => {
-  const session = await installApiMock(page, {
-    overrides: {
-      investigationRuns: { body: runsList([newerFailedRun, RUN_READY]) },
-    },
-  });
+  const olderFailed = {
+    ...newerFailedRun,
+    id: 'run-gate-failed-0',
+    sequence: 1,
+    startedAt: '2026-03-18T09:00:00Z',
+    completedAt: '2026-03-18T09:01:00Z',
+  };
+  const overrides = {
+    investigationRuns: { body: runsList([newerFailedRun, RUN_READY]) },
+  };
+  const session = await installApiMock(page, { overrides });
 
   await page.goto(`/cases/${CASE_ID}/report`);
   await expect(page.getByTestId('report-content')).toBeVisible();
@@ -171,27 +213,16 @@ test('a newer failed attempt is announced without replacing the stored report', 
   await expect(page.getByTestId('report-content')).toContainText(
     'Synthetic markdown for the browser gate'
   );
-  expect(session.foreign).toEqual([]);
-  assertNoForeignNetwork(session, 'A06 newer failed attempt');
-});
 
-test('an older failed attempt is not announced as newer', async ({ page }) => {
-  const olderFailed = {
-    ...newerFailedRun,
-    id: 'run-gate-failed-0',
-    sequence: 1,
-    startedAt: '2026-03-18T09:00:00Z',
-    completedAt: '2026-03-18T09:01:00Z',
-  };
-  await installApiMock(page, {
-    overrides: {
-      investigationRuns: { body: runsList([olderFailed, RUN_READY]) },
-    },
-  });
-
-  await page.goto(`/cases/${CASE_ID}/report`);
+  // Older polarity: the same stored report with an older non-publishing attempt
+  // is never announced as newer.
+  overrides.investigationRuns.body = runsList([olderFailed, RUN_READY]);
+  await page.reload();
   await expect(page.getByTestId('report-content')).toBeVisible();
   await expect(page.getByTestId('report-newer-run-notice')).toHaveCount(0);
+
+  expect(session.foreign).toEqual([]);
+  assertNoForeignNetwork(session, 'A06 newer failed attempt');
 });
 
 test('the frozen pin identifies only its pinned run and never reads the current report', async ({
@@ -248,63 +279,3 @@ test('the scheduled poll re-reads the current report and never a frozen artifact
   assertNoForeignNetwork(session, 'A06 re-read family');
 });
 
-test('a pre-A06 report payload never renders as a proven, complete analysis', async ({
-  page,
-}) => {
-  // The old API shape: the three provenance keys are absent entirely.
-  await installApiMock(page, {
-    overrides: {
-      report: {
-        body: {
-          status: 'generated',
-          markdownPath: 'topic_report.md',
-          markdownContent: '# Synthetic report\n\nA stored paragraph.\n',
-          manifestPath: 'manifest.json',
-        },
-      },
-    },
-  });
-
-  await page.goto(`/cases/${CASE_ID}/report`);
-  await expect(page.getByTestId('report-content')).toBeVisible();
-  await expect(page.getByTestId('report-generating-run')).toContainText('unknown (legacy record)');
-  await expect(page.getByTestId('report-analysis')).toHaveCount(0);
-  await expect(page.getByTestId('report-analysis-unknown')).toBeVisible();
-});
-
-test('a case with no stored report stays not-generated', async ({ page }) => {
-  await installApiMock(page, {
-    overrides: {
-      report: { body: reportPending() },
-    },
-  });
-
-  await page.goto(`/cases/${CASE_ID}/report`);
-  await expect(page.getByTestId('report-state-not-generated')).toBeVisible();
-  await expect(page.getByTestId('report-analysis')).toHaveCount(0);
-  await expect(page.getByTestId('report-newer-run-notice')).toHaveCount(0);
-});
-
-test('the analysis observation shape carries the frozen fields', () => {
-  const observation = completeAnalysis();
-  expect(observation).toMatchObject({
-    version: 'analysis-observation-v1',
-    policyVersion: 'require-usable-analysis-v1',
-    observed: true,
-    coverage: 'complete',
-  });
-  expect(Object.keys(observation.counts)).toEqual(
-    expect.arrayContaining([
-      'requested',
-      'attempted',
-      'valid',
-      'validatedEmpty',
-      'fallback',
-      'unavailable',
-      'unknown',
-      'skipped',
-      'unattempted',
-      'usable',
-    ])
-  );
-});

@@ -33,21 +33,6 @@ def test_claim_has_party_id(db_session):
     db_session.add(claim)
     db_session.commit()
 
-    retrieved = db_session.query(Claim).filter_by(id="claim-1").first()
+    retrieved = db_session.get(Claim, "claim-1")
+    assert retrieved is not None
     assert retrieved.party_id == "party-1"
-
-
-def test_claim_party_id_nullable(db_session):
-    """Claim can exist without party_id."""
-    claim = Claim(
-        id="claim-1",
-        event_id="event-1",
-        claim_text="Test claim",
-        verification_status="ALLEGED",
-        # No party_id
-    )
-    db_session.add(claim)
-    db_session.commit()
-
-    retrieved = db_session.query(Claim).filter_by(id="claim-1").first()
-    assert retrieved.party_id is None

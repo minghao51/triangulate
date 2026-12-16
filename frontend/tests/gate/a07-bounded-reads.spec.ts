@@ -71,6 +71,15 @@ test('the current report downloads through its proven run artifact', async ({ pa
           `/api/cases/${CASE_ID}/investigation-runs/${RUN_READY.id}/artifacts`
     )
   ).toBe(true);
+  // Every artifact-family read addresses only the proven generating run; no
+  // other run's artifacts are ever requested by the current view.
+  const artifactReads = session.audit.filter((entry) => entry.path.endsWith('/artifacts'));
+  expect(artifactReads.length).toBeGreaterThan(0);
+  expect(
+    artifactReads.every((entry) =>
+      entry.path.includes(`/investigation-runs/${RUN_READY.id}/artifacts`)
+    )
+  ).toBe(true);
   assertNoForeignNetwork(session, 'A07 current report download');
 });
 
@@ -104,20 +113,4 @@ test('a legacy path-only current report is unavailable with the operator remedy'
   );
   expect(paths(session)).not.toContain(`/api/cases/${CASE_ID}/report/markdown`);
   assertNoForeignNetwork(session, 'A07 legacy report');
-});
-
-test('the current report never addresses another run', async ({ page }) => {
-  const session = await installApiMock(page);
-
-  await page.goto(`/cases/${CASE_ID}/report`);
-  await expect(page.getByTestId('report-content')).toBeVisible();
-
-  const artifactReads = session.audit.filter((entry) => entry.path.endsWith('/artifacts'));
-  expect(artifactReads.length).toBeGreaterThan(0);
-  expect(
-    artifactReads.every((entry) =>
-      entry.path.includes(`/investigation-runs/${RUN_READY.id}/artifacts`)
-    )
-  ).toBe(true);
-  assertNoForeignNetwork(session, 'A07 current identity');
 });

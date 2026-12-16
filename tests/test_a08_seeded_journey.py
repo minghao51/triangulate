@@ -11,6 +11,7 @@ import importlib.util
 import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -25,31 +26,39 @@ sys.modules[_SPEC.name] = HARNESS
 _SPEC.loader.exec_module(HARNESS)
 
 
-def test_evidence_dir_inside_checkout_is_rejected_without_creating_it():
-    target = HARNESS.REPO_ROOT / "a08-evidence-regression-must-not-exist"
-    assert not target.exists()
-    with pytest.raises(RuntimeError, match="outside the checkout"):
+@pytest.mark.parametrize(
+    ("target_kind", "expected_match"),
+    [
+        ("inside_checkout", "outside the checkout"),
+        ("symlink_into_checkout", "outside the checkout"),
+        ("contains_checkout", "must not contain the checkout"),
+    ],
+)
+def test_evidence_dir_guards_reject_unsafe_targets(
+    tmp_path, target_kind, expected_match
+):
+    if target_kind == "inside_checkout":
+        target = HARNESS.REPO_ROOT / "a08-evidence-regression-must-not-exist"
+        assert not target.exists()
+    elif target_kind == "symlink_into_checkout":
+        link = tmp_path / "checkout-link"
+        link.symlink_to(HARNESS.REPO_ROOT, target_is_directory=True)
+        target = link / "a08-evidence"
+    else:
+        target = HARNESS.REPO_ROOT.parent
+
+    with pytest.raises(RuntimeError, match=expected_match):
         HARNESS.resolve_evidence_dir(target)
-    with pytest.raises(RuntimeError, match="outside the checkout"):
-        HARNESS.run_journey(target, skip_playwright=True)
-    assert not target.exists()
 
-
-def test_symlink_resolved_into_checkout_is_rejected(tmp_path):
-    link = tmp_path / "checkout-link"
-    link.symlink_to(HARNESS.REPO_ROOT, target_is_directory=True)
-    with pytest.raises(RuntimeError, match="outside the checkout"):
-        HARNESS.resolve_evidence_dir(link / "a08-evidence")
-
-
-def test_evidence_dir_that_contains_the_checkout_is_rejected():
-    with pytest.raises(RuntimeError, match="must not contain the checkout"):
-        HARNESS.resolve_evidence_dir(HARNESS.REPO_ROOT.parent)
+    if target_kind == "inside_checkout":
+        with pytest.raises(RuntimeError, match="outside the checkout"):
+            HARNESS.run_journey(target, skip_playwright=True)
+        assert not target.exists()
 
 
 def test_system_or_home_root_is_not_a_disposable_evidence_target():
     with pytest.raises(RuntimeError, match="disposable subdirectory"):
-        HARNESS.resolve_evidence_dir(Path("/tmp"))
+        HARNESS.resolve_evidence_dir(Path(tempfile.gettempdir()))
 
 
 def test_disposable_subdirectory_outside_checkout_is_accepted(tmp_path):

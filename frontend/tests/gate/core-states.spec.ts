@@ -1,15 +1,9 @@
 import { test, expect, type Locator, type Page } from '@playwright/test';
 import {
   CASE_ID,
-  comparisonFor,
-  evidenceDetailFor,
   assertNoForeignNetwork,
   installApiMock,
-  pipelineStatus,
-  reportPending,
   runChangesFor,
-  runHistory,
-  searchResults,
   type MockOptions,
   type MockKey,
 } from './support/mock-api';
@@ -21,10 +15,11 @@ import {
 } from './support/page-hygiene';
 
 /**
- * F16 — the 42 selected states from hub §6 plus the two R01 "uncertain" write
- * states (44 cells), each triggered by an endpoint
+ * F16 — 18 browser-only selected states, each triggered by an endpoint
  * override, a URL value or a real UI interaction, and each proven by a distinct
- * text/DOM marker that only that state renders.
+ * text/DOM marker that only that state renders. States whose contract is
+ * exactly asserted by a Vitest component test were removed after mapping each
+ * cell to that test (see the audit handoff report).
  *
  * The marker column in the report is the `evidence` string below: that is the
  * text actually observed in the browser for this state.
@@ -44,27 +39,9 @@ interface StateCell {
 }
 
 const overview = `/cases/${CASE_ID}`;
-const evidenceDetail = (status: string | null) => ({
-  evidenceDetail: { body: evidenceDetailFor(status) },
-});
-const comparePath = `/cases/${CASE_ID}/compare?left=ev-gate-1&right=ev-gate-2`;
 
 const states: StateCell[] = [
-  // ---------------------------------------------------------------- shared (4)
-  {
-    id: 'shared-loading',
-    path: `/cases/${CASE_ID}/claims`,
-    overrides: { claimsOverview: { hang: true } },
-    marker: (page) => page.locator('[data-state="loading"]').first(),
-    evidence: 'data-state="loading" — "Loading claims for this case."',
-  },
-  {
-    id: 'shared-empty',
-    path: `/cases/${CASE_ID}/parties`,
-    overrides: { parties: { body: [] } },
-    marker: (page) => page.locator('[data-state="empty"]').first(),
-    evidence: '"No parties have been recorded for this case yet."',
-  },
+  // ---------------------------------------------------------------- shared (1)
   {
     id: 'shared-not-found',
     path: `/cases/${CASE_ID}/timeline`,
@@ -72,42 +49,13 @@ const states: StateCell[] = [
     marker: (page) => page.locator('[data-state="not-found"]').first(),
     evidence: '"This case has no timeline recorded."',
   },
-  {
-    id: 'shared-network-error',
-    path: `/cases/${CASE_ID}/parties`,
-    overrides: { parties: { status: 500, body: { detail: 'gate parties backend down' } } },
-    marker: (page) => page.locator('[data-state="network-error"]').first(),
-    evidence: '"The recorded parties could not be loaded." + detail + Retry',
-  },
 
-  // ------------------------------------------------------------- inspector (5)
-  ...[
-    ['inspector-missing-quotation', 'not_provided'],
-    ['inspector-source-unavailable', 'source_unavailable'],
-    ['inspector-ambiguous', 'ambiguous'],
-    ['inspector-no-match', 'no_match'],
-    // A stored value that predates alignment assessment is the legacy fallback.
-    ['inspector-legacy', 'unmapped_legacy_value'],
-  ].map(([id, status]) => ({
-    id: id as string,
-    path: `/cases/${CASE_ID}/evidence?evidence=ev-gate-1&claim=cl-gate-1`,
-    overrides: evidenceDetail(status as string | null),
-    marker: (page: Page) => page.locator(`[data-state="${id}"]`).first(),
-    evidence: `data-state="${id}"`,
-  })),
-
-  // ------------------------------------------------------------ comparison (6)
+  // ------------------------------------------------------------ comparison (3)
   {
     id: 'comparison-selection',
     path: `/cases/${CASE_ID}/compare`,
     marker: (page) => page.locator('[data-state="comparison-selection"]').first(),
     evidence: '"Choose a left and a right source to compare their capture-linked claims."',
-  },
-  {
-    id: 'comparison-same-source',
-    path: `/cases/${CASE_ID}/compare?left=ev-gate-1&right=ev-gate-1`,
-    marker: (page) => page.locator('[data-state="comparison-same-source"]').first(),
-    evidence: '"Choose two different sources."',
   },
   {
     id: 'comparison-no-second-source',
@@ -127,31 +75,8 @@ const states: StateCell[] = [
     marker: (page) => page.locator('.compare-tray[data-state="comparison-empty"]').first(),
     evidence: '"No sources in the draft yet." (tray data-state="comparison-empty")',
   },
-  {
-    id: 'comparison-historical-unavailable',
-    path: comparePath,
-    overrides: { comparison: { body: comparisonFor({ historicalUnavailable: true }) } },
-    marker: (page) =>
-      page.locator('[data-state="comparison-historical-unavailable"]').first(),
-    evidence:
-      '"This capture\'s historical claim alignment is not available. The current claim links are not substituted."',
-  },
-  {
-    id: 'comparison-dependency-warning',
-    path: comparePath,
-    overrides: { comparison: { body: comparisonFor({ dependencyDetected: true }) } },
-    marker: (page) => page.locator('[data-state="comparison-dependency-warning"]').first(),
-    evidence: '"Dependency detected" + recorded dependency reasons',
-  },
 
-  // --------------------------------------------------------------- changes (4)
-  {
-    id: 'changes-initial',
-    path: `/cases/${CASE_ID}/changes`,
-    overrides: { runChanges: { body: runChangesFor('initial') } },
-    marker: (page) => page.getByText('First observation', { exact: true }).first(),
-    evidence: '"First observation" — no earlier successful observation',
-  },
+  // --------------------------------------------------------------- changes (1)
   {
     id: 'changes-pending',
     path: `/cases/${CASE_ID}/changes`,
@@ -159,34 +84,8 @@ const states: StateCell[] = [
     marker: (page) => page.getByText('Run in progress', { exact: true }).first(),
     evidence: '"Run in progress" — a pending run is not an empty delta',
   },
-  {
-    id: 'changes-unavailable',
-    path: `/cases/${CASE_ID}/changes`,
-    overrides: { runChanges: { body: runChangesFor('unavailable') } },
-    marker: (page) => page.getByText('Historical change data unavailable', { exact: true }).first(),
-    evidence: '"Historical change data unavailable"',
-  },
-  {
-    id: 'changes-unchanged-partial',
-    path: `/cases/${CASE_ID}/changes`,
-    overrides: {
-      runChanges: { body: runChangesFor('ready', { total: 0, coverage: 'partial' }) },
-    },
-    marker: (page) => page.getByText('Unchanged', { exact: true }).first(),
-    evidence:
-      '"Coverage: Partial coverage" warning + "Unchanged" + "This says nothing about sources outside the observed scope"',
-  },
 
-  // ---------------------------------------------------------------- search (4)
-  {
-    id: 'search-no-results',
-    path: `/cases/${CASE_ID}/search?q=gate`,
-    overrides: {
-      search: { body: { ...searchResults(), total: 0, items: [] } },
-    },
-    marker: (page) => page.getByText('No matches for this query and these filters.').first(),
-    evidence: '"No matches for this query and these filters."',
-  },
+  // ---------------------------------------------------------------- search (2)
   {
     id: 'search-index-unavailable',
     path: `/cases/${CASE_ID}/search?q=gate`,
@@ -202,17 +101,8 @@ const states: StateCell[] = [
       page.getByRole('heading', { name: 'Search query or filters are invalid' }).first(),
     evidence: '"Search query or filters are invalid"',
   },
-  {
-    id: 'search-out-of-range',
-    path: `/cases/${CASE_ID}/search?q=gate&offset=50`,
-    overrides: {
-      search: { body: { ...searchResults(), total: 3, offset: 50, items: [] } },
-    },
-    marker: (page) => page.getByText(/This page is beyond the last result/).first(),
-    evidence: '"This page is beyond the last result — showing the first page instead."',
-  },
 
-  // ---------------------------------------------------------------- review (5)
+  // ---------------------------------------------------------------- review (6)
   {
     id: 'review-saving',
     path: overview,
@@ -350,41 +240,8 @@ const states: StateCell[] = [
         .first(),
     evidence: 'exception row "Outcome unknown" banner — repeat POSTs blocked, GET reconciliation only',
   },
-  {
-    id: 'exception-empty',
-    path: `/cases/${CASE_ID}/exceptions`,
-    overrides: { exceptions: { body: [] } },
-    marker: (page) => page.locator('[data-state="empty"]').first(),
-    evidence: '"No open exceptions"',
-  },
 
-  // ------------------------------------------------------------ evaluation (2)
-  {
-    id: 'evaluation-unavailable',
-    path: overview,
-    overrides: { evaluation: { body: { latest: null, history: [] } } },
-    marker: (page) => page.getByText('No saved evaluation', { exact: true }).first(),
-    evidence: '"No saved evaluation" — latest: null is a valid recorded answer',
-  },
-  {
-    id: 'evaluation-failed',
-    path: overview,
-    overrides: { evaluation: { status: 500, body: { detail: 'gate evaluation read failed' } } },
-    marker: (page) => page.getByText('Evaluation unavailable', { exact: true }).first(),
-    evidence: '"Evaluation unavailable" + read error detail + Retry',
-  },
-
-  // ---------------------------------------------------------------- report (2)
-  {
-    id: 'report-pending',
-    path: `/cases/${CASE_ID}/report`,
-    overrides: {
-      report: { body: reportPending() },
-      runHistory: { body: [{ ...runHistory()[0], id: 'stage-run-gate-running', status: 'running' }] },
-    },
-    marker: (page) => page.locator('[data-report-state="pending"]').first(),
-    evidence: 'data-report-state="pending" — "Report generation in progress"',
-  },
+  // ---------------------------------------------------------------- report (1)
   {
     id: 'report-download-error',
     path: `/cases/${CASE_ID}/report`,
@@ -394,76 +251,6 @@ const states: StateCell[] = [
     },
     marker: (page) => page.locator('[data-report-state="download-error"]').first(),
     evidence: '"Download error" + "The stored report itself was not changed."',
-  },
-
-  // ------------------------------------------------------------- singletons (6)
-  {
-    id: 'map-empty',
-    path: `/cases/${CASE_ID}/map`,
-    overrides: { timeline: { body: [] } },
-    marker: (page) => page.locator('.map-empty').first(),
-    evidence: '"No geotagged events are available for this case yet."',
-  },
-  {
-    id: 'timeline-unknown',
-    path: `/cases/${CASE_ID}/timeline`,
-    overrides: {
-      timeline: {
-        body: [
-          {
-            id: 'evt-gate-unknown',
-            timestamp: null,
-            title: 'Gate event with no recorded date',
-            summary: 'Recorded event without a date.',
-            verificationStatus: 'unknown',
-            linkedEvidenceCount: 0,
-          },
-        ],
-      },
-    },
-    marker: (page) => page.locator('[data-date-state="unknown"]').first(),
-    evidence: '"Date not recorded" (data-date-state="unknown")',
-  },
-  {
-    id: 'pipeline-unrecorded',
-    path: `/cases/${CASE_ID}/pipeline`,
-    overrides: {
-      pipelineStatus: {
-        body: {
-          ...pipelineStatus(),
-          pointer: {
-            ...pipelineStatus().pointer,
-            currentStage: null,
-            status: 'discovering',
-          },
-        },
-      },
-    },
-    marker: (page) => page.locator('[data-state="pipeline-unrecorded"]').first(),
-    evidence: '"Not recorded" — no pipeline stage is recorded for this case',
-  },
-  {
-    id: 'monitoring-unavailable',
-    path: '/monitoring',
-    marker: (page) => page.locator('[data-state="monitoring-unavailable"]').first(),
-    evidence: '"Not provided by the API" for schedule/next-run and system health',
-  },
-  {
-    id: 'evidence-filter-empty',
-    path: `/cases/${CASE_ID}/evidence?publisher=No%20Recorded%20Publisher`,
-    marker: (page) => page.locator('[data-state="evidence-filter-empty"]').first(),
-    evidence: '"No loaded evidence matches these filters"',
-  },
-  {
-    id: 'narratives-empty',
-    path: `/cases/${CASE_ID}/narratives`,
-    overrides: {
-      claimsOverview: { body: { claims: [], narratives: [] } },
-      parties: { body: [] },
-      timeline: { body: [] },
-    },
-    marker: (page) => page.getByText(/No narrative clusters have been persisted/).first(),
-    evidence: '"No narrative clusters have been persisted for this case."',
   },
 ];
 

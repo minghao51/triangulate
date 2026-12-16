@@ -19,9 +19,9 @@ import {
  *  4. focus + Enter reveals the right stage's recorded detail;
  *  5. the 200 % zoom approximation (640×400 CSS px) keeps the vertical list
  *     usable with no intersecting targets;
- *  6. the run-history table is a named scroll region with a visible cue at
- *     narrow widths, and older grouped runs page through the existing
- *     limit/offset API.
+ *  6. the run-history scroll cue follows the narrow layout and older grouped
+ *     runs page through the existing limit/offset API (the named, focusable
+ *     region itself is asserted in RunHistoryTab.test.tsx).
  *
  * Every `/api/**` request is answered by the synthetic gate API; nothing
  * reaches a backend, port 8000 or the network.
@@ -34,6 +34,12 @@ const LAYOUT_PROJECTS = [
   'webkit-1280x800',
   'webkit-375x812',
 ];
+
+/**
+ * Tests that override the viewport to a fixed size measure the same layout in
+ * every project, so they run once per engine instead of once per gate project.
+ */
+const OVERRIDE_VIEWPORT_PROJECTS = ['chromium-1280x800', 'webkit-1280x800'];
 
 interface StageBox {
   stage: string;
@@ -211,6 +217,30 @@ test.describe('A04 pipeline stage targets at the gate viewports', () => {
       appConsoleErrors: hygiene.consoleErrors,
       pageErrors: hygiene.pageErrors,
     });
+
+    // 200 % zoom approximation: half the CSS px of a 1280 desktop. The stage
+    // list must stay vertical, separated and unclipped at 640x400.
+    await page.setViewportSize({ width: 640, height: 400 });
+    await expect
+      .poll(async () => {
+        const reading = await readStageBoxes(page);
+        return (
+          reading.boxes.length === 7 &&
+          reading.boxes.every(
+            (box, index) =>
+              index === 0 || box.top >= reading.boxes[index - 1].bottom - 0.5
+          )
+        );
+      })
+      .toBe(true);
+    expect(page.viewportSize()?.width).toBe(640);
+    const zoomed = await readStageBoxes(page);
+    assertNoIntersection(zoomed.boxes, 'zoom stage targets');
+    assertInsideTrack(zoomed.boxes, zoomed.track, 'zoom stage targets');
+    for (const box of zoomed.boxes) {
+      expect(box.height, `zoom: ${box.stage} target height`).toBeGreaterThanOrEqual(44);
+    }
+    await captureCell(page, testInfo.project.name, 'a04-zoom-stage-list');
   });
 
   test('focus plus Enter reveals the recorded detail for that stage', async ({ page }, testInfo) => {
@@ -332,13 +362,13 @@ test.describe('A04 long recorded labels', () => {
   });
 });
 
-test.describe('A04 narrow layout and 200 % zoom approximation', () => {
+test.describe('A04 narrow layout', () => {
   test.use({ viewport: { width: 320, height: 640 } });
 
   test('320px keeps the stage list vertical with separated targets', async ({ page }, testInfo) => {
     test.skip(
-      !LAYOUT_PROJECTS.includes(testInfo.project.name),
-      'narrow layout is recorded on the installed gate engines'
+      !OVERRIDE_VIEWPORT_PROJECTS.includes(testInfo.project.name),
+      'the fixed 320px viewport is measured once per installed engine'
     );
     const hygiene = attachPageHygiene(page);
     await installApiMock(page);
@@ -371,32 +401,8 @@ test.describe('A04 narrow layout and 200 % zoom approximation', () => {
   });
 });
 
-test.describe('A04 zoomed narrow layout', () => {
-  // 200 % zoom approximation: half the CSS px of a 1280 desktop.
-  test.use({ viewport: { width: 640, height: 400 } });
-
-  test('640x400 keeps targets separated and unclipped', async ({ page }, testInfo) => {
-    test.skip(
-      !LAYOUT_PROJECTS.includes(testInfo.project.name),
-      'zoom layout is recorded on the installed gate engines'
-    );
-    await installApiMock(page);
-    await openPipeline(page);
-
-    expect(page.viewportSize()?.width).toBe(640);
-
-    const { boxes, track } = await readStageBoxes(page);
-    assertNoIntersection(boxes, 'zoom stage targets');
-    assertInsideTrack(boxes, track, 'zoom stage targets');
-    for (const box of boxes) {
-      expect(box.height, `zoom: ${box.stage} target height`).toBeGreaterThanOrEqual(44);
-    }
-    await captureCell(page, testInfo.project.name, 'a04-zoom-stage-list');
-  });
-});
-
 test.describe('A04 run-history reader', () => {
-  test('narrow readers get a named scroll region with a visible cue', async (
+  test('narrow readers get a visible scroll cue and exact machine time', async (
     { page },
     testInfo
   ) => {
@@ -409,11 +415,8 @@ test.describe('A04 run-history reader', () => {
     await page.goto(`/cases/${CASE_ID}/run-history`);
     await expect(page.getByRole('heading', { name: 'Pipeline Execution History' })).toBeVisible();
 
-    const region = page.locator('[data-scroll-region="stage-attempts"]');
-    await expect(region).toHaveAttribute('role', 'region');
-    await expect(region).toHaveAttribute('tabindex', '0');
-    await expect(region).toHaveAttribute('aria-label', /stage attempts/i);
-
+    // The region's role/aria-label/tabindex are proven in RunHistoryTab.test.tsx;
+    // the browser gate owns the width-dependent cue visibility and machine time.
     const cue = page.locator('[data-scroll-cue="stage-attempts"]');
     const viewport = page.viewportSize();
     if (viewport && viewport.width < 768) {
@@ -507,21 +510,52 @@ test.describe('A04 run-history reader', () => {
 });
 
 test.describe('A04 launch guide', () => {
-  test('copies the exact command and states the next action', async ({ page }, testInfo) => {
+  test('clipboard denial selects the exact command for manual copying and states the next action', async (
+    { page },
+    testInfo
+  ) => {
     test.skip(
       !LAYOUT_PROJECTS.includes(testInfo.project.name),
       'launch-guide interaction is recorded on the installed gate engines'
     );
     const hygiene = attachPageHygiene(page);
     const session = await installApiMock(page);
+
+    // Force clipboard denial so the manual-selection fallback is what is asserted,
+    // never the happy-path copy this browser may or may not allow.
+    await page.addInitScript(() => {
+      try {
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          get: () => undefined,
+        });
+      } catch {
+        const clipboard = navigator.clipboard;
+        if (clipboard) {
+          Object.defineProperty(clipboard, 'writeText', {
+            configurable: true,
+            value: () => Promise.reject(new Error('clipboard denied')),
+          });
+        }
+      }
+    });
+
     await page.goto('/cases/new');
     await expect(page.getByRole('heading', { name: 'Operator Launch Guide' })).toBeVisible();
 
     const command = 'uv run triangulate fetch-topic "Gaza ceasefire negotiations"';
-    await page.getByRole('button', { name: `Copy command: ${command}` }).click();
-    await expect(
-      page.getByRole('status').filter({ hasText: /Copied the exact command|Clipboard unavailable/ })
-    ).toBeVisible();
+    const copyButton = page.getByRole('button', { name: `Copy command: ${command}` });
+    await copyButton.click();
+
+    const status = page.getByRole('status').filter({ hasText: /Clipboard unavailable/ });
+    await expect(status).toBeVisible();
+    await expect(status).toContainText(/press Ctrl\+C/);
+    // Feedback never claims a copy that did not happen.
+    await expect(page.getByRole('status').filter({ hasText: /Copied the exact command/ })).toHaveCount(0);
+    await expect(copyButton).toHaveText('Copy command');
+    // The exact command text is selected for manual copying.
+    const selected = await page.evaluate(() => window.getSelection()?.toString() ?? '');
+    expect(selected).toBe(command);
 
     await expect(page.getByTestId('operator-next-action')).toContainText(/Case Explorer/i);
     const explorer = page.getByRole('link', { name: /Open Case Explorer/i });

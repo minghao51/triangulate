@@ -61,6 +61,8 @@ describe('NarrativeLandscape truthful states', () => {
     expect(screen.queryByText('Origin Narrative')).toBeNull();
     expect(screen.queryByText('Response Narrative')).toBeNull();
     expect(screen.queryByText('Impact Narrative')).toBeNull();
+    // Unavailable sentiment is reported plainly, never as a verification ratio.
+    expect(screen.getByText('Not provided')).toBeDefined();
     expect(screen.getByText(/This read API provides no sentiment field/i)).toBeDefined();
     expect(screen.queryByText(/Overall Sentiment/i)).toBeNull();
     expect(screen.queryByText(/Cluster Sentinel/i)).toBeNull();
@@ -127,15 +129,6 @@ describe('NarrativeLandscape truthful states', () => {
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
     expect(await screen.findByText('Narrative Clusters')).toBeDefined();
   });
-
-  it('reports unavailable sentiment instead of a verification ratio', async () => {
-    apiMocks.getClaimsOverviewForCase.mockResolvedValue({ claims: [claim('c1', 'x', null)], narratives: [] });
-    renderNarrative();
-
-    expect(await screen.findByText('Not provided')).toBeDefined();
-    expect(screen.getByText(/This read API provides no sentiment field/i)).toBeDefined();
-    expect(screen.queryByText(/Overall Sentiment/i)).toBeNull();
-  });
 });
 
 describe('NarrativeLandscape missing case id', () => {
@@ -166,7 +159,7 @@ describe('NarrativeLandscape stance basis, links and empty state', () => {
     apiMocks.getTimelineForCase.mockResolvedValue([]);
   });
 
-  it('shows a recorded basis for every stance and never a truth verdict', async () => {
+  it('shows a recorded basis for every stance, including missing provenance, and never a truth verdict', async () => {
     apiMocks.getClaimsOverviewForCase.mockResolvedValue({ claims: [], narratives: [] });
     apiMocks.getPartiesForCase.mockResolvedValue([
       {
@@ -187,21 +180,6 @@ describe('NarrativeLandscape stance basis, links and empty state', () => {
         isModelInferred: false,
         associatedClaimsCount: 0,
       },
-    ]);
-
-    renderNarrative();
-
-    expect(await screen.findByText('Model Party')).toBeDefined();
-    expect(screen.getByText('Model-derived stance')).toBeDefined();
-    expect(screen.getByText('Recorded stance')).toBeDefined();
-    // Stances stay neutral badges; no verified/true wording is rendered.
-    expect(screen.queryByText(/verified/i)).toBeNull();
-    expect(screen.queryByText(/human review/i)).toBeNull();
-  });
-
-  it('renders "Origin not recorded" when the stance provenance flag is missing', async () => {
-    apiMocks.getClaimsOverviewForCase.mockResolvedValue({ claims: [], narratives: [] });
-    apiMocks.getPartiesForCase.mockResolvedValue([
       {
         id: 'p-legacy',
         name: 'Legacy Party',
@@ -214,8 +192,15 @@ describe('NarrativeLandscape stance basis, links and empty state', () => {
 
     renderNarrative();
 
-    expect(await screen.findByText('Origin not recorded')).toBeDefined();
+    expect(await screen.findByText('Model Party')).toBeDefined();
+    expect(screen.getByText('Model-derived stance')).toBeDefined();
+    expect(screen.getByText('Recorded stance')).toBeDefined();
+    // Missing provenance is named explicitly rather than guessed.
+    expect(screen.getByText('Origin not recorded')).toBeDefined();
     expect(screen.getByText('Stance basis not recorded')).toBeDefined();
+    // Stances stay neutral badges; no verified/true wording is rendered.
+    expect(screen.queryByText(/verified/i)).toBeNull();
+    expect(screen.queryByText(/human review/i)).toBeNull();
     expect(screen.queryByText(/human/i)).toBeNull();
   });
 
@@ -227,7 +212,7 @@ describe('NarrativeLandscape stance basis, links and empty state', () => {
       })
     );
 
-    const { container } = renderNarrative();
+    const { container, unmount } = renderNarrative();
 
     // Loading state first: no narratives-empty marker while data is pending.
     expect(await screen.findByText('Loading narrative data…')).toBeDefined();
@@ -242,18 +227,17 @@ describe('NarrativeLandscape stance basis, links and empty state', () => {
     expect(container.querySelector('[data-state="empty"]')).not.toBeNull();
     // Empty is not a failure: no alert is rendered.
     expect(screen.queryByRole('alert')).toBeNull();
-  });
 
-  it('keeps the network error state distinct from the empty narratives state', async () => {
+    unmount();
+
+    // A failing overview yields the network error state, never the empty state.
     apiMocks.getClaimsOverviewForCase.mockRejectedValueOnce(new Error('overview down'));
-
-    const { container } = renderNarrative();
-
+    const errorView = renderNarrative();
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toContain('overview down');
     expect(screen.queryByText(/No narrative clusters have been persisted/i)).toBeNull();
-    expect(container.querySelector('.narratives-empty')).toBeNull();
-    expect(container.querySelector('[data-state="empty"]')).toBeNull();
+    expect(errorView.container.querySelector('.narratives-empty')).toBeNull();
+    expect(errorView.container.querySelector('[data-state="empty"]')).toBeNull();
   });
 
   it('renders no invented claim links for a cluster whose claims carry no recorded IDs', async () => {

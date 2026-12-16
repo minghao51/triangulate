@@ -1401,27 +1401,6 @@ def test_capture_window_http_rejects_bad_ranges_with_422(
 
 
 @pytest.mark.parametrize("selector", ["snapshotId", "snapshot_id"])
-@pytest.mark.parametrize("resource", ["claim", "evidence"])
-def test_snapshot_aware_readers_resolve_or_404(
-    client: TestClient, workbench: Workbench, selector: str, resource: str
-) -> None:
-    """Supported selectors are accepted and an unknown snapshot is a 404.
-
-    A supplied selector must never silently fall back to the current rows, so an
-    unresolvable snapshot ID resolves explicitly instead of returning live data.
-    """
-    path = {
-        "claim": f"/api/cases/{workbench.case_id}/claims/{workbench.claim_id}",
-        "evidence": (
-            f"/api/cases/{workbench.case_id}/evidence/{workbench.evidence['exact']}"
-        ),
-    }[resource]
-    response = client.get(path, params={selector: "snapshot-missing"})
-    assert response.status_code == 404
-    assert "Snapshot snapshot-missing not found" in response.text
-
-
-@pytest.mark.parametrize("selector", ["snapshotId", "snapshot_id"])
 @pytest.mark.parametrize(
     "path_template",
     [
@@ -1516,6 +1495,19 @@ def test_http_404_for_unknown_and_cross_case_resources(
         ).status_code
         == 404
     )
+    # Supported snapshot selectors are accepted, but an unknown snapshot must
+    # resolve explicitly to 404 instead of silently falling back to live rows.
+    claim_path = (
+        f"/api/cases/{workbench.case_id}/claims/{workbench.claim_id}"
+    )
+    evidence_path = (
+        f"/api/cases/{workbench.case_id}/evidence/{workbench.evidence['exact']}"
+    )
+    for selector in ("snapshotId", "snapshot_id"):
+        for path in (claim_path, evidence_path):
+            response = client.get(path, params={selector: "snapshot-missing"})
+            assert response.status_code == 404
+            assert "Snapshot snapshot-missing not found" in response.text
 
 
 @pytest.mark.parametrize("path_suffix", ["claims/{claim}", "evidence/{evidence}"])

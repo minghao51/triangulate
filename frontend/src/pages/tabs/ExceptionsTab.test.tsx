@@ -262,9 +262,32 @@ describe('ExceptionsTab write states', () => {
     expect(apiMocks.submitExceptionAction.mock.calls[1]).toEqual(['case-1', 'exc-1', 'resolve']);
   });
 
-  it('refuses a confirmed retry when the row no longer permits the recorded action', async () => {
-    apiMocks.submitExceptionAction.mockRejectedValueOnce(new Error('network down'));
+  it('keeps the read recovery available when the recovery GET fails', async () => {
+    apiMocks.getExceptionsForCase
+      .mockResolvedValueOnce(twoExceptions)
+      .mockRejectedValueOnce(new Error('queue refresh failed'))
+      .mockRejectedValueOnce(new Error('recovery read failed'));
 
+    const first = renderTab();
+    await screen.findByText('First exception');
+    fireEvent.click(within(rowFor('exc-1')).getByRole('button', { name: 'Resolve' }));
+    expect(await within(rowFor('exc-1')).findByText('Accepted; refresh failed')).toBeDefined();
+
+    fireEvent.click(within(rowFor('exc-1')).getByRole('button', { name: 'Retry refresh (GET)' }));
+    expect(await within(rowFor('exc-1')).findByText('recovery read failed')).toBeDefined();
+    expect(within(rowFor('exc-1')).getByText('Accepted; refresh failed')).toBeDefined();
+    expect(
+      within(rowFor('exc-1')).getByRole('button', { name: 'Retry refresh (GET)' }).hasAttribute('disabled')
+    ).toBe(false);
+    expect(apiMocks.submitExceptionAction).toHaveBeenCalledTimes(1);
+    first.unmount();
+
+    // A confirmed retry is refused when the reconciliation read shows the row
+    // no longer permits the recorded action.
+    vi.clearAllMocks();
+    clearExceptionRowAttempts();
+    apiMocks.submitExceptionAction.mockRejectedValueOnce(new Error('network down'));
+    apiMocks.getExceptionsForCase.mockResolvedValue(twoExceptions);
     renderTab();
     await screen.findByText('First exception');
     fireEvent.click(within(rowFor('exc-1')).getByRole('button', { name: 'Resolve' }));
@@ -285,42 +308,13 @@ describe('ExceptionsTab write states', () => {
     expect(apiMocks.submitExceptionAction).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps the read recovery available when the recovery GET fails', async () => {
-    apiMocks.getExceptionsForCase
-      .mockResolvedValueOnce(twoExceptions)
-      .mockRejectedValueOnce(new Error('queue refresh failed'))
-      .mockRejectedValueOnce(new Error('recovery read failed'));
-
-    renderTab();
-    await screen.findByText('First exception');
-    fireEvent.click(within(rowFor('exc-1')).getByRole('button', { name: 'Resolve' }));
-    expect(await within(rowFor('exc-1')).findByText('Accepted; refresh failed')).toBeDefined();
-
-    fireEvent.click(within(rowFor('exc-1')).getByRole('button', { name: 'Retry refresh (GET)' }));
-    expect(await within(rowFor('exc-1')).findByText('recovery read failed')).toBeDefined();
-    expect(within(rowFor('exc-1')).getByText('Accepted; refresh failed')).toBeDefined();
-    expect(
-      within(rowFor('exc-1')).getByRole('button', { name: 'Retry refresh (GET)' }).hasAttribute('disabled')
-    ).toBe(false);
-    expect(apiMocks.submitExceptionAction).toHaveBeenCalledTimes(1);
-  });
-
-  it('treats an ack that names another case as an unknown outcome', async () => {
-    apiMocks.submitExceptionAction.mockResolvedValueOnce({ id: 'case-other' });
-
-    renderTab();
-    await screen.findByText('First exception');
-    fireEvent.click(within(rowFor('exc-1')).getByRole('button', { name: 'Resolve' }));
-
-    expect(await within(rowFor('exc-1')).findByText('Outcome unknown')).toBeDefined();
-    expect(within(rowFor('exc-1')).getByRole('button', { name: 'Resolve' }).hasAttribute('disabled')).toBe(true);
-    expect(apiMocks.submitExceptionAction).toHaveBeenCalledTimes(1);
-  });
-
-  it('treats an ack that names no case at all as an unknown outcome', async () => {
-    // R01: the endpoint answers with a `CaseListItem`, so a success body with no
-    // case identity cannot prove the expected result was recorded.
-    apiMocks.submitExceptionAction.mockResolvedValueOnce({});
+  it.each([
+    ['another case', { id: 'case-other' }],
+    ['no case at all', {}],
+  ])('treats an ack that names %s as an unknown outcome', async (_label, ack) => {
+    // R01: the endpoint answers with a `CaseListItem`, so a success body that
+    // does not name this case cannot prove the expected result was recorded.
+    apiMocks.submitExceptionAction.mockResolvedValueOnce(ack);
 
     renderTab();
     await screen.findByText('First exception');
@@ -329,12 +323,11 @@ describe('ExceptionsTab write states', () => {
     expect(await within(rowFor('exc-1')).findByText('Outcome unknown')).toBeDefined();
     expect(within(rowFor('exc-1')).queryByText('Saved and refreshed')).toBeNull();
     // No ordinary POST may follow an unverifiable ack.
-    for (const label of ['Resolve', 'Defer']) {
-      const button = within(rowFor('exc-1')).getByRole('button', { name: label });
+    for (const action of ['Resolve', 'Defer']) {
+      const button = within(rowFor('exc-1')).getByRole('button', { name: action });
       expect(button.hasAttribute('disabled')).toBe(true);
       fireEvent.click(button);
     }
-    await new Promise((resolve) => setTimeout(resolve, 40));
     expect(apiMocks.submitExceptionAction).toHaveBeenCalledTimes(1);
 
     // Only a read reconciles it, and that still does not claim success.
@@ -417,13 +410,13 @@ describe('ExceptionsTab severity disclosure', () => {
     renderTab();
     await screen.findByText('High row');
 
-    const expected: Array<[string, string]> = [
-      ['exc-high', 'Severity: High'],
-      ['exc-medium', 'Severity: Medium'],
-      ['exc-low', 'Severity: Low'],
+    const expected: Array<[string, string, string]> = [
+      ['exc-high', 'Severity: High', 'high'],
+      ['exc-medium', 'Severity: Medium', 'medium'],
+      ['exc-low', 'Severity: Low', 'low'],
     ];
 
-    for (const [id, text] of expected) {
+    for (const [id, text, level] of expected) {
       const row = rowFor(id);
       const label = within(row).getByText(text);
       // Visible, real text — not a colour or a glyph alone.
@@ -434,21 +427,10 @@ describe('ExceptionsTab severity disclosure', () => {
       const icon = row.querySelector('.exc-icon') as HTMLElement;
       expect(icon.getAttribute('aria-hidden')).toBe('true');
       expect(icon.textContent).toBe('');
+      // The card carries the recorded severity class alongside the label.
+      expect(row.className).toContain(`severity-${level}`);
       // Exactly one announcement of the severity per row.
       expect((row.textContent ?? '').match(new RegExp(text, 'g'))).toHaveLength(1);
     }
-  });
-
-  it('keeps the severity class on the card alongside the written label', async () => {
-    apiMocks.getExceptionsForCase.mockResolvedValue([
-      openException({ id: 'exc-high', severity: 'high', message: 'High row' }),
-    ]);
-
-    renderTab();
-    await screen.findByText('High row');
-
-    const row = rowFor('exc-high');
-    expect(row.className).toContain('severity-high');
-    expect(within(row).getByText('Severity: High')).toBeDefined();
   });
 });

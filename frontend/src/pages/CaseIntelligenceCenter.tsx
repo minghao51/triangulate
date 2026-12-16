@@ -27,7 +27,15 @@ import {
   getReviewActivityForCase,
   submitCaseReviewAction,
 } from '../services/api';
-import { ApiError } from '../services/api-error';
+import {
+  ackIdentifiesCase,
+  blocksOrdinaryPost,
+  messageOf,
+  writeStateFromError,
+  WRITE_TONE_COLOR,
+  type WriteState,
+  type WriteStateKind,
+} from './write-outcome';
 import { useCaseStore } from '../stores/case-store';
 import {
   buildViewHref,
@@ -528,25 +536,6 @@ const CaseIntelligenceCenter: React.FC = () => {
 // fresh one. `retry: false` on the mutations means nothing here ever repeats a
 // POST by itself: only the operator can, and only after confirming.
 
-type WriteStateKind =
-  | 'idle'
-  | 'pending'
-  | 'saved'
-  | 'conflict'
-  | 'blocked'
-  | 'failed'
-  | 'uncertain'
-  | 'reconciled'
-  | 'refresh-failed'
-  | 'stale';
-
-interface WriteState {
-  kind: WriteStateKind;
-  detail?: string | null;
-  /** `dataUpdatedAt` of the read refresh that proved this save. */
-  epoch?: number;
-}
-
 const IDLE_WRITE_STATE: WriteState = { kind: 'idle' };
 
 type ActiveWriteKind = Exclude<WriteStateKind, 'idle'>;
@@ -614,57 +603,6 @@ const WRITE_STATE_COPY: Record<ActiveWriteKind, WriteStateCopy> = {
     role: 'status',
   },
 };
-
-const WRITE_TONE_COLOR: Record<WriteStateCopy['tone'], string> = {
-  success: '#00ff9d',
-  warning: '#ffb800',
-  danger: '#ff4757',
-  info: '#00d4ff',
-};
-
-/**
- * Classify a failed POST.
- *
- * Only the statuses this service uses to refuse a write before it is applied are
- * proof of refusal: 409 (writer conflict at admission), 422 (invalid/blocked
- * target) and the known 404 (missing case/exception). Any other response — a 5xx,
- * an unexpected 4xx, or no response at all — can arrive after the write
- * committed, so it is an unknown outcome, never a rejection.
- */
-function writeStateFromError(error: unknown): WriteState {
-  if (error instanceof ApiError) {
-    if (error.status === 409) return { kind: 'conflict', detail: error.message };
-    if (error.status === 422) return { kind: 'blocked', detail: error.message };
-    if (error.status === 404) return { kind: 'failed', detail: `404: ${error.message}` };
-    return {
-      kind: 'uncertain',
-      detail: `The server answered ${error.status} (${error.message}); that is not proof this write was refused.`,
-    };
-  }
-  // No HTTP response at all: the transport outcome is genuinely unknown.
-  return { kind: 'uncertain', detail: messageOf(error) };
-}
-
-function messageOf(error: unknown): string | null {
-  return error instanceof Error ? error.message : null;
-}
-
-/**
- * States in which an ordinary POST is forbidden for this operation: an attempt is
- * in flight, the server acknowledged a write whose read failed, the outcome is
- * unknown, or a read reconciled it without proof. Only a deliberate submit from
- * idle/saved/stale/conflict/blocked/failed — or one explicitly confirmed retry —
- * may POST again.
- */
-function blocksOrdinaryPost(state: WriteState, recoveryPending: boolean): boolean {
-  if (recoveryPending) return true;
-  return (
-    state.kind === 'pending' ||
-    state.kind === 'refresh-failed' ||
-    state.kind === 'uncertain' ||
-    state.kind === 'reconciled'
-  );
-}
 
 /**
  * One review/annotation write operation.
@@ -740,10 +678,6 @@ function reviewFormRecord(caseId: string): ReviewFormRecord {
 function annotationAckMatches(ack: unknown): boolean {
   const id = (ack as { id?: unknown } | null)?.id;
   return typeof id === 'string' && id.length > 0;
-}
-
-function caseAckMatches(ack: unknown, caseId: string): boolean {
-  return (ack as { id?: unknown } | null)?.id === caseId;
 }
 
 const WriteStateBanner: React.FC<{ state: WriteState; children?: React.ReactNode }> = ({
@@ -911,7 +845,7 @@ const OverviewTab: React.FC<{
       ),
     onSuccess: async (ack, attempt) => {
       const { payload, attemptId } = attempt;
-      if (!caseAckMatches(ack, payload.caseId)) {
+      if (!ackIdentifiesCase(ack, payload.caseId)) {
         // An ack that cannot identify the recorded case is not proof of success.
         commitRecord(payload.caseId, (record) =>
           isCurrentAttempt(record.review, attemptId)

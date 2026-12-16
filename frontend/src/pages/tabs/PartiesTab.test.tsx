@@ -131,38 +131,6 @@ describe('PartiesTab reader states', () => {
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
   });
 
-  it('keeps one cache entry per case so two cases can never share results', async () => {
-    apiMocks.getPartiesForCase.mockImplementation((caseId: string) =>
-      Promise.resolve([makeParty(`${caseId}-only`)])
-    );
-
-    const queryClient = newClient();
-    const { rerenderWith } = (() => {
-      const result = renderParties('case-a', queryClient);
-      return {
-        rerenderWith: (id: string) =>
-          result.rerender(
-            <QueryClientProvider client={queryClient}>
-              <PartiesTab caseId={id} />
-            </QueryClientProvider>
-          ),
-      };
-    })();
-
-    expect(await screen.findByText('Party case-a-only')).toBeDefined();
-
-    rerenderWith('case-b');
-    expect(await screen.findByText('Party case-b-only')).toBeDefined();
-    expect(screen.queryByText('Party case-a-only')).toBeNull();
-
-    expect(queryClient.getQueryData<Party[]>(['parties', 'case-a'])?.map((p) => p.id)).toEqual([
-      'case-a-only',
-    ]);
-    expect(queryClient.getQueryData<Party[]>(['parties', 'case-b'])?.map((p) => p.id)).toEqual([
-      'case-b-only',
-    ]);
-  });
-
   it('keeps an expanded card and its focus across a background refetch', async () => {
     apiMocks.getPartiesForCase.mockResolvedValue([makeParty('a'), makeParty('b')]);
 
@@ -199,9 +167,12 @@ describe('PartiesTab recorded stance basis and links', () => {
   });
 
   it('shows the recorded basis for model-derived and recorded stances, never a truth verdict', async () => {
+    const legacyParty = { ...makeParty('legacy') } as Partial<Party>;
+    delete (legacyParty as { isModelInferred?: boolean }).isModelInferred;
     apiMocks.getPartiesForCase.mockResolvedValue([
       makeParty('model', { isModelInferred: true }),
       makeParty('plain', { isModelInferred: false }),
+      legacyParty as Party,
     ]);
 
     const { container } = renderParties('case-1');
@@ -215,27 +186,16 @@ describe('PartiesTab recorded stance basis and links', () => {
       container.querySelector('[data-party-id="plain"]')?.getAttribute('data-stance-basis')
     ).toBe('recorded');
 
-    // A recorded stance is not a truth/verification verdict.
-    expect(screen.queryByText(/verified/i)).toBeNull();
-    expect(screen.queryByText(/^true$/i)).toBeNull();
-    expect(screen.queryByText(/human review/i)).toBeNull();
-  });
-
-  it('renders "Origin not recorded" when the party provenance flag is missing', async () => {
-    const legacyParty = { ...makeParty('legacy') } as Partial<Party>;
-    delete (legacyParty as { isModelInferred?: boolean }).isModelInferred;
-    apiMocks.getPartiesForCase.mockResolvedValue([legacyParty as Party]);
-
-    const { container } = renderParties('case-1');
-
+    // Missing provenance is reported as not recorded, never inferred as a
+    // human-review or verification verdict.
     expect(await screen.findByText('Origin not recorded')).toBeDefined();
     expect(screen.getByText('Stance basis not recorded')).toBeDefined();
     expect(
       container.querySelector('[data-party-id="legacy"]')?.getAttribute('data-stance-basis')
     ).toBe('unknown');
-    // Missing provenance must not be inferred as human review or verification.
     expect(screen.queryByText(/human/i)).toBeNull();
     expect(screen.queryByText(/verified/i)).toBeNull();
+    expect(screen.queryByText(/^true$/i)).toBeNull();
   });
 
   it('links only claim IDs the party record actually carries', async () => {

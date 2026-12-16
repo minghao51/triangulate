@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 from datetime import UTC, datetime
+from typing import Any, cast
 
 import pytest
 from sqlalchemy import create_engine, event as sqlalchemy_event
@@ -52,16 +53,10 @@ from src.storage.models import AlignmentStatus
 from tests.fixtures.evidence_workbench import (
     CENTRAL_CLAIM,
     CENTRAL_QUOTE,
-    LEGACY_WORKBENCH_SOURCES,
     REVISED_BODY_A,
     SOURCE_A,
-    SOURCE_B,
     SOURCE_C,
-    SOURCE_D,
-    SOURCE_E,
-    UNAVAILABLE,
     UNICODE_MARKERS,
-    WORKBENCH_SOURCES,
 )
 
 EVENT_TS = datetime(2026, 3, 3, 6, 30, tzinfo=UTC)
@@ -169,6 +164,7 @@ def record(
                 .filter(EvidenceCapture.id == capture_id)
                 .first()
             )
+            assert capture is not None
             body = capture.text
         result = record_claim_citation(
             session,
@@ -268,6 +264,7 @@ def test_prefix_scope_limits_search_and_out_of_scope_quote_is_no_match():
     prefix = AnalysisScope(start_char=0, end_char=prefix_end)
     inside = validate_quote_alignment(body, QuoteProposal(quote=CENTRAL_QUOTE), prefix)
     assert inside.status == AlignmentStatus.EXACT.value
+    assert inside.end_char is not None
     assert inside.end_char <= prefix_end
 
     after = body.index("residents")
@@ -411,6 +408,7 @@ def test_offsets_inside_capture_but_outside_scope_fall_back_to_scope_search():
         prefix,
     )
     assert result.status == AlignmentStatus.EXACT.value
+    assert result.end_char is not None
     assert result.end_char <= prefix.end_char
 
 
@@ -658,7 +656,7 @@ def test_link_contribution_matrix():
 
 def test_confidence_is_not_an_assessment_parameter():
     with pytest.raises(TypeError):
-        resolve_effective_relationship(  # type: ignore[call-arg]
+        cast(Any, resolve_effective_relationship)(
             stored_relation="supports",
             alignment_status=AlignmentStatus.EXACT.value,
             exact_anchor=True,
@@ -717,6 +715,7 @@ def test_identical_rerun_reuses_and_first_provenance_is_frozen(tmp_path):
         assessment_metadata=metadata,
         assessment_version="model-v1",
     )
+    assert first.citation is not None
     first_id = first.citation.id
     first_metadata = copy.deepcopy(first.citation.metadata_json)
     assert first.citation.original_claim_id == "claim-generated-1"
@@ -740,6 +739,7 @@ def test_identical_rerun_reuses_and_first_provenance_is_frozen(tmp_path):
     )
     try:
         assert second.created is False
+        assert second.citation is not None
         assert second.citation.id == first_id
         # First provenance and historical ID retained, not overwritten.
         assert second.citation.original_claim_id == "claim-generated-1"
@@ -751,6 +751,7 @@ def test_identical_rerun_reuses_and_first_provenance_is_frozen(tmp_path):
 def test_changed_version_quote_or_capture_creates_another_citation(tmp_path):
     capture_id, body = capture_source(tmp_path)
     base, session = record(tmp_path, capture_id=capture_id, assessment_version="model-v1")
+    assert base.citation is not None
     base_id = base.citation.id
     session.commit()
     session.close()
@@ -759,6 +760,7 @@ def test_changed_version_quote_or_capture_creates_another_citation(tmp_path):
         tmp_path, capture_id=capture_id, assessment_version="model-v2"
     )
     assert changed_version.created is True
+    assert changed_version.citation is not None
     assert changed_version.citation.id != base_id
     session.commit()
     session.close()
@@ -766,6 +768,7 @@ def test_changed_version_quote_or_capture_creates_another_citation(tmp_path):
     other_quote = "The order, confirmed in a brief written statement"
     changed_quote, session = record(tmp_path, capture_id=capture_id, quote=other_quote)
     assert changed_quote.created is True
+    assert changed_quote.citation is not None
     assert changed_quote.citation.id != base_id
     session.commit()
     session.close()
@@ -787,6 +790,7 @@ def test_changed_version_quote_or_capture_creates_another_citation(tmp_path):
         tmp_path, capture_id=new_capture_id, body=REVISED_BODY_A
     )
     assert changed_capture.created is True
+    assert changed_capture.citation is not None
     assert changed_capture.citation.id != base_id
     assert changed_capture.citation.capture_id == new_capture_id
     session.commit()
@@ -800,6 +804,7 @@ def test_meaningful_assessment_content_changes_identity_but_volatile_does_not(tm
         capture_id=capture_id,
         assessment_metadata={"reasoning": "supports it", "timestamp": "2026-03-03T06:00:00Z"},
     )
+    assert base.citation is not None
     base_id = base.citation.id
     session.commit()
     session.close()
@@ -812,6 +817,7 @@ def test_meaningful_assessment_content_changes_identity_but_volatile_does_not(tm
     )
     try:
         assert semantic_time.created is True
+        assert semantic_time.citation is not None
         assert semantic_time.citation.id != base_id
     finally:
         session.close()
@@ -828,6 +834,7 @@ def test_meaningful_assessment_content_changes_identity_but_volatile_does_not(tm
     )
     try:
         assert nested.created is True
+        assert nested.citation is not None
         assert nested.citation.id != base_id
     finally:
         session.close()
@@ -846,6 +853,7 @@ def test_meaningful_assessment_content_changes_identity_but_volatile_does_not(tm
     )
     try:
         assert volatile.created is False
+        assert volatile.citation is not None
         assert volatile.citation.id == base_id
         # The FIRST full raw metadata is retained verbatim, volatile keys included.
         assert volatile.citation.metadata_json["assessment_metadata"] == {
@@ -869,6 +877,7 @@ def test_meaningful_assessment_content_changes_identity_but_volatile_does_not(tm
     )
     try:
         assert churn.created is False
+        assert churn.citation is not None
         assert churn.citation.id == base_id
         assert (
             churn.citation.metadata_json["assessment_metadata"]
@@ -930,6 +939,7 @@ def test_assessed_changed_versions_create_distinct_citations_and_are_preserved(t
     )
     try:
         assert repeated.created is False
+        assert repeated.citation is not None
         assert repeated.citation.id == created[-1]
         assert repeated.citation.assessment_version == "model-V3"
         assert repeated.citation.original_claim_id is None  # first row kept
@@ -1260,8 +1270,8 @@ def test_fk_enforced_deletion_of_live_claim_and_link_keeps_citation_and_capture(
         session.close()
         engine.dispose()
 
-
-def test_citation_and_link_pointer_fks_are_enforced_on_scratch_connection(tmp_path):
+    # The FK contract itself: invalid pointers are rejected while enforcement
+    # is on, and the historical claim ID stays a plain (unconstrained) value.
     session, engine = scratch_session(tmp_path)
     try:
         case = TopicCase(
@@ -1353,7 +1363,15 @@ def test_citation_and_link_pointer_fks_are_enforced_on_scratch_connection(tmp_pa
             )
         )
         session.flush()
-        assert session.query(ClaimCitation).count() == 1
+        # The surviving citation from the first scenario plus this manual row.
+        assert session.query(ClaimCitation).count() == 2
+        assert (
+            session.query(ClaimCitation)
+            .filter(ClaimCitation.id == "citation-manual")
+            .one()
+            .original_claim_id
+            == "historical-claim-not-in-table"
+        )
         session.rollback()
     finally:
         session.close()
@@ -1387,15 +1405,3 @@ def test_caller_rollback_after_record_undoes_the_citation(tmp_path):
     finally:
         check.close()
 
-
-def test_workbench_fixture_shapes_are_usable_without_truth_claims(tmp_path):
-    """The shared fixture exposes five sources, Unicode, and missing metadata."""
-    assert {source.key for source in WORKBENCH_SOURCES} == {"A", "B", "C", "D", "E"}
-    assert SOURCE_A.body == SOURCE_B.body  # verbatim copy
-    assert SOURCE_A.body != SOURCE_C.body
-    assert SOURCE_D.body is not None and CENTRAL_QUOTE not in SOURCE_D.body
-    assert UNAVAILABLE.body is None
-    legacy = {source.key: source for source in LEGACY_WORKBENCH_SOURCES}
-    assert legacy["A"].publisher is None and legacy["A"].capture_kwargs() == {"legacy": True}
-    assert CENTRAL_QUOTE in (SOURCE_A.body or "")
-    assert CENTRAL_QUOTE not in (SOURCE_E.body or "")

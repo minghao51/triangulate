@@ -45,6 +45,7 @@ def _payload(
     evidence: list[dict] | None = None,
     reviews: list[dict] | None = None,
     narratives: list[dict] | None = None,
+    exceptions: list[dict] | None = None,
 ) -> dict:
     return {
         "articles": articles or [],
@@ -55,7 +56,7 @@ def _payload(
         "evidence": evidence or [],
         "captures": [],
         "reviews": reviews or [],
-        "exceptions": [],
+        "exceptions": exceptions or [],
         "parties": [],
         "partyInvestigations": [],
         "narratives": narratives or [],
@@ -241,6 +242,116 @@ class TestChangeOriginAttribution:
         # presented as the link's origin.
         assert change["originRunId"] is None
         assert change["observedByRunId"] == "run-observed"
+
+    def test_exception_change_keeps_unknown_origin(self):
+        """Exception changes have no recorded run origin, only an observer."""
+        exception = {
+            "id": "exception-1",
+            "type": "needs_more_sources",
+            "stage": "RETRIEVE",
+            "status": "open",
+            "severity": "high",
+            "message": "Need more sources.",
+            "resolutionNotes": None,
+            "updatedAt": "2026-03-03T06:30:00",
+        }
+        baseline = _payload(
+            events=[_event("event-1", origin="run-a")],
+            exceptions=[exception],
+        )
+        current = _payload(
+            events=[_event("event-1", origin="run-a")],
+            exceptions=[
+                {
+                    **exception,
+                    "status": "resolved",
+                    "resolutionNotes": "Checked source list.",
+                    "updatedAt": "2026-03-04T00:00:00",
+                }
+            ],
+        )
+
+        change = _by_type(_delta(baseline, current))["exception_changed"]
+
+        assert change["entityType"] == "exception"
+        assert change["entityId"] == "exception-1"
+        assert change["originRunId"] is None
+        assert change["observedByRunId"] == "run-observed"
+        assert change["before"]["status"] == "open"
+        assert change["after"]["status"] == "resolved"
+
+    def test_review_change_origin_comes_from_its_event(self):
+        """A review's recorded event origin is separate from the observer."""
+        baseline = _payload(
+            events=[_event("event-1", origin="run-a")],
+            reviews=[
+                {
+                    "id": "review-1",
+                    "eventId": "event-1",
+                    "status": "pending",
+                    "reviewedAt": None,
+                    "notes": None,
+                    "analysisHash": "hash-1",
+                }
+            ],
+        )
+        current = _payload(
+            events=[_event("event-1", origin="run-a")],
+            reviews=[
+                {
+                    "id": "review-1",
+                    "eventId": "event-1",
+                    "status": "approved",
+                    "reviewedAt": "2026-03-04T00:00:00",
+                    "notes": "Reviewed",
+                    "analysisHash": "hash-1",
+                }
+            ],
+        )
+
+        change = _by_type(_delta(baseline, current))["review_state_changed"]
+
+        assert change["entityType"] == "review"
+        assert change["entityId"] == "review-1"
+        assert change["originRunId"] == "run-a"
+        assert change["observedByRunId"] == "run-observed"
+
+    def test_narrative_change_is_not_an_invented_change_type(self):
+        """Narrative content is not a documented change type.
+
+        The frozen change vocabulary in
+        docs/architecture/20261118-case-snapshots.md lists only article, capture,
+        claim, classification, relationship, review and exception changes, so a
+        narrative-only semantic change must remain a ready delta with no invented
+        change row (and must not collapse the delta to an unavailable state).
+        """
+
+        def narrative(stance: str) -> dict:
+            return {
+                "id": "narrative-1",
+                "clusterId": "event-1:1",
+                "stanceSummary": stance,
+                "sourceCount": 2,
+                "keyThemes": ["ports"],
+                "mainEntities": ["Authority"],
+            }
+
+        baseline = _payload(
+            events=[_event("event-1", origin="run-a")],
+            narratives=[narrative("Mixed")],
+        )
+        current = _payload(
+            events=[_event("event-1", origin="run-a")],
+            narratives=[narrative("Supportive")],
+        )
+        assert semantic_view(baseline) != semantic_view(current)
+
+        delta = _delta(baseline, current)
+
+        assert delta["availability"] == "ready"
+        assert [
+            item for item in delta["changes"] if item["entityType"] == "narrative"
+        ] == []
 
 
 class TestSemanticProjection:

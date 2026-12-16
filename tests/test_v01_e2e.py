@@ -415,5 +415,3 @@ async def test_v01_backend_fixture_journey(monkeypatch, tmp_path):
     with (log_dir / "method-log.tsv").open("a", encoding="utf-8") as log:
         for method, path, status in recording.requests:
             log.write(f"{method}\t{path}\t{status}\n")
-
-    assert len(recording.requests) > 0

@@ -1,6 +1,5 @@
 """Tests for content ingestion."""
 
-import logging
 from typing import Any, cast
 from unittest.mock import patch, MagicMock
 
@@ -139,52 +138,45 @@ def _polling_fetcher() -> PollingFetcher:
     )
 
 
-def test_update_source_commits_and_closes_session():
+def _patch_healthy_feed():
+    """Build the patches for the feedparser and full-article boundaries."""
+    return (
+        patch("src.ingester.rss.feedparser.parse"),
+        patch.object(RSSFeed, "_fetch_full_article", return_value=""),
+    )
+
+
+def test_fetch_commits_and_closes_source_update_session():
     fetcher = _polling_fetcher()
     session = _FakeSession()
     _install_fake_database(fetcher, _FakeDatabase(lambda: session))
 
-    fetcher._update_source("test-source", SourceType.RSS, "https://example.com/feed.xml")
+    with patch("src.ingester.rss.feedparser.parse") as mock_parse:
+        mock_parse.return_value = {
+            "entries": [],
+            "bozo": False,
+            "version": "rss20",
+        }
+        articles = fetcher.fetch_from_source("test_source", limit=5)
 
+    assert articles == []
     assert session.committed is True
     assert session.closed is True
     assert session.rolled_back is False
     assert len(session.added) == 1
+    source = session.added[0]
+    assert source.name == "test_source"
+    assert source.type == SourceType.RSS
+    assert source.url == "https://example.com/feed.xml"
+    assert source.last_fetched is not None
 
 
 @pytest.mark.parametrize("fail_on", ["query", "add", "commit"])
-def test_update_source_rolls_back_and_closes_on_write_failure(fail_on):
+def test_metadata_update_failure_rolls_back_and_keeps_healthy_articles(fail_on):
+    """A logged metadata failure must not discard fetched articles."""
     fetcher = _polling_fetcher()
     session = _FakeSession(fail_on=fail_on)
     _install_fake_database(fetcher, _FakeDatabase(lambda: session))
-
-    fetcher._update_source("test-source", SourceType.RSS, "https://example.com/feed.xml")
-
-    assert session.committed is False
-    assert session.rolled_back is True
-    assert session.closed is True
-
-
-def test_update_source_is_safe_when_session_cannot_be_created(caplog):
-    fetcher = _polling_fetcher()
-
-    def boom():
-        raise RuntimeError("session construction failed")
-
-    _install_fake_database(fetcher, _FakeDatabase(boom))
-
-    with caplog.at_level(logging.ERROR):
-        fetcher._update_source(
-            "test-source", SourceType.RSS, "https://example.com/feed.xml"
-        )
-
-    assert "session construction failed" in caplog.text
-
-
-def test_metadata_update_failure_keeps_healthy_articles():
-    """A logged metadata failure must not discard fetched articles."""
-    fetcher = _polling_fetcher()
-    _install_fake_database(fetcher, _FakeDatabase(lambda: _FakeSession(fail_on="query")))
     entry = {
         "title": "Healthy article",
         "link": "https://example.com/article1",
@@ -193,10 +185,38 @@ def test_metadata_update_failure_keeps_healthy_articles():
         "author": "Test Author",
     }
 
-    with (
-        patch("src.ingester.rss.feedparser.parse") as mock_parse,
-        patch.object(RSSFeed, "_fetch_full_article", return_value=""),
-    ):
+    parse_patch, full_article_patch = _patch_healthy_feed()
+    with parse_patch as mock_parse, full_article_patch:
+        mock_parse.return_value = {
+            "entries": [entry],
+            "bozo": False,
+            "version": "rss20",
+        }
+        articles = fetcher.fetch_from_source("test_source", limit=5)
+
+    assert len(articles) == 1
+    assert articles[0]["title"] == "Healthy article"
+    assert session.committed is False
+    assert session.rolled_back is True
+    assert session.closed is True
+
+
+def test_fetch_is_safe_when_source_session_cannot_be_created():
+    fetcher = _polling_fetcher()
+
+    def boom():
+        raise RuntimeError("session construction failed")
+
+    _install_fake_database(fetcher, _FakeDatabase(boom))
+    entry = {
+        "title": "Healthy article",
+        "link": "https://example.com/article1",
+        "description": "Test description",
+        "published_parsed": (2024, 3, 1, 12, 0, 0, 0, 0, 0),
+        "author": "Test Author",
+    }
+    parse_patch, full_article_patch = _patch_healthy_feed()
+    with parse_patch as mock_parse, full_article_patch:
         mock_parse.return_value = {
             "entries": [entry],
             "bozo": False,

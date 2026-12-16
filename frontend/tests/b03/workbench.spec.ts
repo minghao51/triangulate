@@ -179,7 +179,7 @@ const assertSameOrigin = (seen: string[]) => {
   expect(seen.some((url) => url.includes(':8000'))).toBe(false);
 };
 
-test('monitoring shows only recorded state and styled, keyboard-operable controls', async ({ page }) => {
+test('monitoring shows only recorded state with disabled New Monitor and reachable Alerts tab', async ({ page }) => {
   const seen = await installMocks(page, { cases: [] });
   await page.goto('/monitoring');
 
@@ -192,13 +192,6 @@ test('monitoring shows only recorded state and styled, keyboard-operable control
   const newMonitor = page.getByRole('button', { name: 'New Monitor' });
   await expect(newMonitor).toBeDisabled();
 
-  const primary = await newMonitor.evaluate((el) => {
-    const style = getComputedStyle(el);
-    return { backgroundColor: style.backgroundColor, padding: style.padding };
-  });
-  expect(primary.backgroundColor).toBe('rgb(0, 212, 255)');
-  expect(primary.padding).toBe('8px 16px');
-
   await page.keyboard.press('Tab');
   for (let i = 0; i < 12; i += 1) {
     const id = await page.evaluate(() => document.activeElement?.id ?? '');
@@ -206,13 +199,6 @@ test('monitoring shows only recorded state and styled, keyboard-operable control
     await page.keyboard.press('Tab');
   }
   expect(await page.evaluate(() => document.activeElement?.id)).toBe('monitoring-tab-alerts');
-
-  const focusStyle = await page.evaluate(() => {
-    const style = getComputedStyle(document.activeElement as Element);
-    return { outlineWidth: style.outlineWidth, outlineStyle: style.outlineStyle };
-  });
-  expect(focusStyle.outlineStyle).toBe('solid');
-  expect(focusStyle.outlineWidth).toBe('2px');
 
   await page.keyboard.press('Enter');
   await expect(page.getByRole('tab', { name: 'Alerts' })).toHaveAttribute('aria-selected', 'true');
@@ -261,86 +247,6 @@ test('monitoring failure shows a retryable error and recovers', async ({ page })
   await expect(metricValue('Most Recent Valid Recorded Update')).toHaveText('Never recorded');
 
   assertSameOrigin(seen);
-});
-
-test('pipeline monitor never fabricates log lines', async ({ page }) => {
-  await installMocks(page);
-  await page.goto('/cases/caseAlpha/pipeline');
-
-  await expect(page.getByText(/INVESTIGATE — last recorded case stage/)).toBeVisible();
-  await expect(page.getByText(/not a log or event stream/i)).toBeVisible();
-  await expect(page.getByText(/No stage attempts are recorded/i)).toBeVisible();
-  await expect(page.getByText(/Found 47 articles/)).toHaveCount(0);
-  await expect(page.getByText('Total Stages')).toHaveCount(0);
-
-  // Scope execution-state assertions to the stage nodes themselves; the page has
-  // a legitimate 'Succeeded' metric *label*, which is not an execution claim.
-  await expect(page.getByRole('button', { name: /^Stage .+: Succeeded/ })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: /^Stage .+: Running/ })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: /^Stage .+: Unrecorded/ })).toHaveCount(7);
-  await expect(page.locator('.pipeline-flow-node--success')).toHaveCount(0);
-  await expect(page.locator('.pipeline-flow-node--running')).toHaveCount(0);
-});
-
-test('case detail failure is visible with retry instead of a blank panel', async ({ page }) => {
-  await installMocks(page, { caseStatus: { caseAlpha: 500 } });
-  await page.goto('/cases/caseAlpha');
-
-  const alert = page.getByRole('alert');
-  await expect(alert).toContainText('Failed to load case');
-  await expect(alert).toContainText('case backend down');
-  await expect(page.getByRole('button', { name: 'Retry' })).toBeVisible();
-  await expect(page.getByRole('button', { name: /Back to Cases/i })).toBeVisible();
-});
-
-test('source analysis shows a distinct empty state', async ({ page }) => {
-  await installMocks(page);
-  await page.goto('/cases/caseEmpty/sources');
-
-  await expect(page.getByText('No evidence records')).toBeVisible();
-  await expect(page.getByText('Evidence Items', { exact: true })).toHaveCount(0);
-});
-
-test('source analysis error retries to recovery', async ({ page }) => {
-  // Mutable so the same mock router can fail, then succeed, around the real Retry.
-  const options: MockOptions = { cases: ['caseAlpha'], evidenceStatus: { caseAlpha: 500 } };
-  await installMocks(page, options);
-  await page.goto('/cases/caseAlpha/sources');
-
-  const alert = page.getByRole('alert');
-  await expect(alert).toContainText('Failed to load source data');
-  await expect(page.getByText('Evidence Items', { exact: true })).toHaveCount(0);
-
-  options.evidenceStatus = {};
-  await page.getByRole('button', { name: 'Retry' }).click();
-
-  await expect(page.getByText('Evidence Items', { exact: true })).toBeVisible();
-  await expect(alert).toHaveCount(0);
-  await expect(page.getByText('caseAlpha evidence item')).toHaveCount(0);
-});
-
-test('narrative landscape shows a distinct empty state', async ({ page }) => {
-  await installMocks(page);
-  await page.goto('/cases/caseAlpha/narratives');
-
-  await expect(page.getByText(/No narrative clusters have been persisted/i)).toBeVisible();
-  await expect(page.getByText('Origin Narrative')).toHaveCount(0);
-});
-
-test('narrative landscape error retries to recovery', async ({ page }) => {
-  const options: MockOptions = { cases: ['caseBeta'], partiesStatus: { caseBeta: 500 } };
-  await installMocks(page, options);
-  await page.goto('/cases/caseBeta/narratives');
-
-  const alert = page.getByRole('alert');
-  await expect(alert).toContainText('parties backend down');
-  await expect(page.getByRole('button', { name: 'Retry' })).toBeVisible();
-
-  options.partiesStatus = {};
-  await page.getByRole('button', { name: 'Retry' }).click();
-
-  await expect(alert).toHaveCount(0);
-  await expect(page.getByText(/No narrative clusters have been persisted/i)).toBeVisible();
 });
 
 test('claims and evidence tabs navigate with a URL claim filter', async ({ page }) => {

@@ -4,6 +4,7 @@ import logging
 import uuid
 from typing import Any, List, Optional
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from src.storage.models import Party
@@ -33,18 +34,23 @@ class PartyService:
             List of created Party objects
         """
         parties = []
+        pending: dict[str, Party] = {}
         for party_info in party_data.get("parties", []):
             canonical_name = party_info["canonical_name"]
-            party = (
-                self.session.query(Party)
-                .filter_by(canonical_name=canonical_name)
-                .first()
-            )
+            party = pending.get(canonical_name)
+            if party is None:
+                party = (
+                    self.session.execute(
+                        select(Party).where(Party.canonical_name == canonical_name)
+                    )
+                    .scalars()
+                    .first()
+                )
             if party is None:
                 party = Party(
                     id=str(uuid.uuid4()),
                     canonical_name=canonical_name,
-                    aliases=party_info["aliases"],
+                    aliases=party_info.get("aliases", []),
                     description=party_info.get("reasoning", ""),
                     event_id=event_id,
                 )
@@ -59,6 +65,7 @@ class PartyService:
                 if party_info.get("reasoning"):
                     party.description = party_info["reasoning"]
                 party.event_id = event_id
+            pending[canonical_name] = party
             parties.append(party)
 
         self.session.commit()

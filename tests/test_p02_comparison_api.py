@@ -525,7 +525,46 @@ class TestComparisonReadModel:
         assert right["coverage"]["attributed_claim_count"] == 1
         assert "excluded" in right["coverage"]["caveat"]
 
-    def test_validation_and_ownership(self, workbench):
+
+@pytest.fixture
+def client(workbench, tmp_path):
+    service = TopicCaseService({"ai": {"model": "test-model"}}, output_root=tmp_path)
+    app.dependency_overrides[get_case_service] = lambda: service
+    try:
+        yield TestClient(app)
+    finally:
+        app.dependency_overrides.clear()
+
+
+class TestComparisonHttpContract:
+    def test_comparison_contract_and_default_captures(self, client, workbench):
+        response = client.get(
+            f"/api/cases/{CASE_ID}/comparison",
+            params={
+                "left": workbench["left_evidence"],
+                "right": workbench["right_evidence"],
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["caseId"] == CASE_ID
+        assert payload["leftCaptureId"] == workbench["left_capture"]
+        assert payload["rightCaptureId"] == workbench["right_capture"]
+        assert payload["left"]["captureId"] == workbench["left_capture"]
+        assert payload["claims"]["total"] == 4
+        assert payload["claims"]["limit"] == 25
+        assert payload["claims"]["offset"] == 0
+        assert payload["claims"]["hasMore"] is False
+        assert payload["dependency"]["copyDetected"] is True
+        assert payload["policy"]["version"] == "comparison-read-policy-v1"
+        row = payload["claims"]["rows"][0]
+        assert "claimSignature" in row
+        assert "contradiction" in row
+        assert "analysisScope" in payload["left"]
+        assert "coverage" in payload["left"]
+
+    def test_query_validation_and_snapshot_selector(self, client, workbench):
+        # The read model enforces the same validation and ownership contract.
         session = db_session()
         try:
             with pytest.raises(ComparisonInvalid):
@@ -568,68 +607,6 @@ class TestComparisonReadModel:
         finally:
             session.close()
 
-    def test_reads_do_not_mutate(self, workbench):
-        session = db_session()
-        try:
-            before = (
-                session.scalar(select(func.count()).select_from(EvidenceCapture)),
-                session.scalar(select(func.count()).select_from(ClaimEvidenceLink)),
-                session.scalar(select(func.count()).select_from(Claim)),
-            )
-            read_comparison(
-                session,
-                case_id=CASE_ID,
-                left_evidence_id=workbench["left_evidence"],
-                right_evidence_id=workbench["right_evidence"],
-            )
-            after = (
-                session.scalar(select(func.count()).select_from(EvidenceCapture)),
-                session.scalar(select(func.count()).select_from(ClaimEvidenceLink)),
-                session.scalar(select(func.count()).select_from(Claim)),
-            )
-        finally:
-            session.close()
-        assert before == after
-
-
-@pytest.fixture
-def client(workbench, tmp_path):
-    service = TopicCaseService({"ai": {"model": "test-model"}}, output_root=tmp_path)
-    app.dependency_overrides[get_case_service] = lambda: service
-    try:
-        yield TestClient(app)
-    finally:
-        app.dependency_overrides.clear()
-
-
-class TestComparisonHttpContract:
-    def test_comparison_contract_and_default_captures(self, client, workbench):
-        response = client.get(
-            f"/api/cases/{CASE_ID}/comparison",
-            params={
-                "left": workbench["left_evidence"],
-                "right": workbench["right_evidence"],
-            },
-        )
-        assert response.status_code == 200
-        payload = response.json()
-        assert payload["caseId"] == CASE_ID
-        assert payload["leftCaptureId"] == workbench["left_capture"]
-        assert payload["rightCaptureId"] == workbench["right_capture"]
-        assert payload["left"]["captureId"] == workbench["left_capture"]
-        assert payload["claims"]["total"] == 4
-        assert payload["claims"]["limit"] == 25
-        assert payload["claims"]["offset"] == 0
-        assert payload["claims"]["hasMore"] is False
-        assert payload["dependency"]["copyDetected"] is True
-        assert payload["policy"]["version"] == "comparison-read-policy-v1"
-        row = payload["claims"]["rows"][0]
-        assert "claimSignature" in row
-        assert "contradiction" in row
-        assert "analysisScope" in payload["left"]
-        assert "coverage" in payload["left"]
-
-    def test_query_validation_and_snapshot_selector(self, client, workbench):
         same = client.get(
             f"/api/cases/{CASE_ID}/comparison",
             params={
@@ -688,6 +665,28 @@ class TestComparisonHttpContract:
         assert wrong_capture.status_code == 404
 
     def test_pagination_params_and_no_mutation_route(self, client, workbench):
+        session = db_session()
+        try:
+            before = (
+                session.scalar(select(func.count()).select_from(EvidenceCapture)),
+                session.scalar(select(func.count()).select_from(ClaimEvidenceLink)),
+                session.scalar(select(func.count()).select_from(Claim)),
+            )
+            read_comparison(
+                session,
+                case_id=CASE_ID,
+                left_evidence_id=workbench["left_evidence"],
+                right_evidence_id=workbench["right_evidence"],
+            )
+            after = (
+                session.scalar(select(func.count()).select_from(EvidenceCapture)),
+                session.scalar(select(func.count()).select_from(ClaimEvidenceLink)),
+                session.scalar(select(func.count()).select_from(Claim)),
+            )
+        finally:
+            session.close()
+        assert before == after
+
         page = client.get(
             f"/api/cases/{CASE_ID}/comparison",
             params={

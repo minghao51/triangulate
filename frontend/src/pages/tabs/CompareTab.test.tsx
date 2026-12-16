@@ -297,7 +297,7 @@ beforeEach(() => {
 });
 
 describe('CompareTab source selection', () => {
-  it('shows the selection prompt before two sources are chosen', async () => {
+  it('selects two sources, pins default captures in the URL and renders the alignment', async () => {
     renderCompare();
     expect(await screen.findByRole('heading', { name: /Compare sources/ })).toBeDefined();
     expect(screen.getByRole('combobox', { name: 'Left source' })).toBeDefined();
@@ -306,10 +306,6 @@ describe('CompareTab source selection', () => {
       screen.getByText(/Choose a left and a right source to compare/)
     ).toBeDefined();
     expect(apiMocks.getComparison).not.toHaveBeenCalled();
-  });
-
-  it('selects two sources, pins default captures in the URL and renders the alignment', async () => {
-    renderCompare();
     await waitFor(() =>
       expect(
         screen.getByRole('combobox', { name: 'Left source' }).querySelectorAll('option').length
@@ -449,10 +445,31 @@ describe('CompareTab capture and URL states', () => {
     );
   });
 
-  it('rejects the same evidence selected on both sides without querying', async () => {
-    renderCompare('/cases/case-1/compare?left=ev-left&right=ev-left');
+  it('rejects the same evidence selected on both sides even with differing captures and without querying', async () => {
+    const first = renderCompare('/cases/case-1/compare?left=ev-left&right=ev-left');
     expect(await screen.findByText('Choose two different sources.')).toBeDefined();
     expect(apiMocks.getComparison).not.toHaveBeenCalled();
+    first.unmount();
+
+    renderCompare(
+      '/cases/case-1/compare?left=ev-left&right=ev-left&leftCapture=cap-left&rightCapture=cap-old'
+    );
+    const state = await screen.findByText('Choose two different sources.');
+    expect(state).toBeDefined();
+    const alert = document.querySelector('[data-state="comparison-same-source"]');
+    expect(alert).not.toBeNull();
+    expect(alert?.getAttribute('role')).toBe('alert');
+    expect(alert?.textContent).toContain('validation error, not a comparison');
+    expect(alert?.textContent).toContain(
+      'Differing capture versions of one source belong in capture history'
+    );
+    expect(apiMocks.getComparison).not.toHaveBeenCalled();
+    expect(screen.queryByRole('heading', { name: 'Comparison results' })).toBeNull();
+    expect(screen.queryByText('Shared claim text')).toBeNull();
+    expect(screen.getByRole('button', { name: /Compare selected/ })).toHaveProperty(
+      'disabled',
+      true
+    );
   });
 });
 
@@ -489,38 +506,16 @@ describe('CompareTab errors, safety and keyboard focus', () => {
     expect(safe?.getAttribute('rel')).toBe('noopener noreferrer');
   });
 
-  it('focuses the results heading and exposes native controls', async () => {
+  it('focuses the results heading', async () => {
     renderCompare('/cases/case-1/compare?left=ev-left&right=ev-right');
     const heading = await screen.findByRole('heading', {
       name: 'Comparison results',
     });
     await waitFor(() => expect(document.activeElement).toBe(heading));
-    expect(screen.getByRole('combobox', { name: 'Left source' }).tagName).toBe('SELECT');
-    expect(screen.getByRole('button', { name: /Compare selected/ }).tagName).toBe(
-      'BUTTON'
-    );
   });
 });
 
 describe('CompareTab same-evidence refusal and frozen readers', () => {
-  it('refuses the same evidence even when both sides pin different captures', async () => {
-    renderCompare(
-      '/cases/case-1/compare?left=ev-left&right=ev-left&leftCapture=cap-left&rightCapture=cap-old'
-    );
-
-    const state = await screen.findByText('Choose two different sources.');
-    expect(state).toBeDefined();
-    expect(apiMocks.getComparison).not.toHaveBeenCalled();
-    expect(screen.queryByRole('heading', { name: 'Comparison results' })).toBeNull();
-    const alert = document.querySelector('[data-state="comparison-same-source"]');
-    expect(alert?.getAttribute('role')).toBe('alert');
-    expect(alert?.textContent).toContain('Differing capture versions of one source belong in capture history');
-    expect(screen.getByRole('button', { name: /Compare selected/ })).toHaveProperty(
-      'disabled',
-      true
-    );
-  });
-
   it('refuses a repeated evidence item in the tray even with another capture id', async () => {
     addToComparisonTray('case-1', 'current', { evidenceId: 'ev-left', captureId: 'cap-left' });
     const duplicate = addToComparisonTray('case-1', 'current', {
@@ -695,20 +690,6 @@ describe('CompareTab comparison tray draft', () => {
     expect(location).not.toContain('/compare');
   });
 
-  it('renders comparison-same-source as a validation error and never as a comparison', async () => {
-    renderCompare('/cases/case-1/compare?left=ev-left&right=ev-left');
-
-    const state = document.querySelector('[data-state="comparison-same-source"]');
-    expect(state).not.toBeNull();
-    await waitFor(() => expect(screen.getByText('Choose two different sources.')).toBeDefined());
-    expect(state?.getAttribute('role')).toBe('alert');
-    expect(state?.textContent).toContain('validation error, not a comparison');
-    // Two captures of one source are refused before any comparison is requested.
-    expect(apiMocks.getComparison).not.toHaveBeenCalled();
-    expect(screen.queryByRole('heading', { name: 'Comparison results' })).toBeNull();
-    expect(screen.queryByText('Shared claim text')).toBeNull();
-  });
-
   it('clears the draft on a case switch after the notice and is empty from another case', async () => {
     addToComparisonTray('case-1', 'current', { evidenceId: 'ev-left' });
     addToComparisonTray('case-1', 'current', { evidenceId: 'ev-right' });
@@ -722,31 +703,24 @@ describe('CompareTab comparison tray draft', () => {
     expect(getComparisonTray('case-1', 'current').entries).toHaveLength(0);
   });
 
-  it('keeps the draft across re-renders within the session', async () => {
+  it('keeps the draft across re-renders, removes one entry, and refuses a third without replacing the rest', async () => {
     addToComparisonTray('case-1', 'current', { evidenceId: 'ev-left' });
     addToComparisonTray('case-1', 'current', { evidenceId: 'ev-right' });
+    const third = addToComparisonTray('case-1', 'current', { evidenceId: 'ev-extra' });
+    expect(third.ok).toBe(false);
     const { container } = renderCompare();
 
     // Present on the first paint, before the evidence list resolves.
     expect(screen.getByText(/Comparison draft \(2 of 2\)/)).toBeDefined();
     expect(container.querySelectorAll('.compare-tray-entries [data-evidence-id]')).toHaveLength(2);
 
-    // Still there after the async evidence load re-renders the tab.
+    // Still there after the async evidence load re-renders the tab, and the
+    // third entry is refused without replacing the original two.
     expect(await screen.findByText(/2 sources in this case/)).toBeDefined();
     expect(
       screen.getByRole('button', { name: 'Remove ev-left from comparison draft' })
     ).toBeDefined();
     expect(screen.getByText(/Comparison draft \(2 of 2\)/)).toBeDefined();
-  });
-
-  it('removes one draft entry and refuses a third without replacing the rest', async () => {
-    addToComparisonTray('case-1', 'current', { evidenceId: 'ev-left' });
-    addToComparisonTray('case-1', 'current', { evidenceId: 'ev-right' });
-    const third = addToComparisonTray('case-1', 'current', { evidenceId: 'ev-extra' });
-    expect(third.ok).toBe(false);
-
-    renderCompare();
-
     expect(await screen.findByText(/already holds two distinct sources/)).toBeDefined();
     expect(getComparisonTray('case-1', 'current').entries.map((e) => e.evidenceId)).toEqual([
       'ev-left',

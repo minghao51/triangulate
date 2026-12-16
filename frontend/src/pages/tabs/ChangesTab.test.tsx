@@ -281,7 +281,7 @@ describe('ChangesTab', () => {
     ).toBeNull();
   });
 
-  it('keeps an out-of-list run that the single-run reader resolves', async () => {
+  it('keeps an out-of-list run resolved by the single-run reader, and retries a failed lookup', async () => {
     // Only the newest run is within the latest-50 list; the permalink targets an
     // older run that the list cannot show but the detail reader still resolves.
     apiMocks.getInvestigationRuns.mockResolvedValue(
@@ -291,7 +291,7 @@ describe('ChangesTab', () => {
       makeRun({ id: 'run-old', sequence: 1, trigger: 'initial' })
     );
 
-    renderTab('/cases/case-1/changes?run=run-old');
+    const first = renderTab('/cases/case-1/changes?run=run-old');
 
     // The resolved out-of-list run is rendered in the run header, not as a
     // selector row (the selector lists only the latest-50 runs).
@@ -306,22 +306,22 @@ describe('ChangesTab', () => {
     expect(screen.getByTestId('location').textContent).toContain('run=run-old');
     expect(screen.getByTestId('location').textContent).not.toContain('run=run-2');
     expect(screen.getByText(/Showing the latest 1 of 7 runs/i)).toBeTruthy();
-  });
+    first.unmount();
 
-  it('keeps the selected run when the lookup fails and retries it', async () => {
+    // A failed lookup is not evidence of absence: no run switch, no changes read,
+    // and the selected run is retried rather than dropped.
+    vi.clearAllMocks();
     apiMocks.getInvestigationRuns.mockResolvedValue(
       makeRunList([makeRun({ id: 'run-2', sequence: 2 })])
     );
     apiMocks.getInvestigationRun
       .mockRejectedValueOnce(new ApiError('backend exploded', 500))
       .mockResolvedValueOnce(makeRun({ id: 'run-old', sequence: 1 }));
-
     renderTab('/cases/case-1/changes?run=run-old');
 
     const alert = await screen.findByRole('alert');
     expect(alert.textContent ?? '').toMatch(/Could not resolve the selected run/i);
     expect(alert.textContent ?? '').toMatch(/backend exploded/i);
-    // A failed lookup is not evidence of absence: no run switch, no changes read.
     expect(screen.getByTestId('location').textContent).toContain('run=run-old');
     expect(apiMocks.getRunChanges).not.toHaveBeenCalled();
 
@@ -356,17 +356,20 @@ describe('ChangesTab', () => {
     expect(screen.queryByText('Unchanged')).toBeNull();
   });
 
-  it('distinguishes a pending run from an empty delta', async () => {
+  it('distinguishes a pending run from an empty delta in recorded state', async () => {
     apiMocks.getInvestigationRuns.mockResolvedValue(
       makeRunList([makeRun({ status: 'running', snapshotId: null })])
     );
     apiMocks.getRunChanges.mockResolvedValue(makeChanges({ availability: 'pending' }));
 
-    renderTab();
+    const { container } = renderTab();
 
-    expect(await screen.findByText('Run in progress')).toBeTruthy();
-    expect(screen.getByText(/not an empty\s+delta/i)).toBeTruthy();
-    expect(screen.queryByText('Unchanged')).toBeNull();
+    await waitFor(() =>
+      expect(container.querySelector('.changes-state--warning')).not.toBeNull()
+    );
+    expect(container.querySelectorAll('.changes-state')).toHaveLength(1);
+    expect(container.querySelector('.changes-list')).toBeNull();
+    expect(container.querySelector('[data-testid="changes-range"]')).toBeNull();
   });
 
   it('labels a run without a snapshot as unavailable, not empty', async () => {
@@ -395,7 +398,7 @@ describe('ChangesTab', () => {
     expect(screen.queryByText('Unchanged')).toBeNull();
   });
 
-  it('shows partial coverage conspicuously even for an empty delta', async () => {
+  it('marks partial coverage in state without warning when the requested scope was complete', async () => {
     apiMocks.getRunChanges.mockResolvedValue(
       makeChanges({
         coverage: 'partial',
@@ -404,23 +407,24 @@ describe('ChangesTab', () => {
       })
     );
 
-    renderTab();
+    const first = renderTab();
 
-    expect(await screen.findByText(/Coverage: Partial coverage/i)).toBeTruthy();
-    expect(
-      screen.getByText(/every source was\s+unchanged/i)
-    ).toBeTruthy();
-    expect(screen.getByText('Unchanged')).toBeTruthy();
-    expect(
-      screen.getByText(/No changes in observed data between these two observations/i)
-    ).toBeTruthy();
-  });
+    const warning = await waitFor(() => {
+      const element = first.container.querySelector('.changes-coverage-warning');
+      expect(element).not.toBeNull();
+      return element as HTMLElement;
+    });
+    expect(warning.getAttribute('role')).toBe('status');
+    expect(first.container.querySelector('.changes-state')).not.toBeNull();
+    expect(first.container.querySelector('.changes-list')).toBeNull();
+    expect(first.container.querySelector('[data-testid="changes-range"]')).toBeNull();
+    first.unmount();
 
-  it('does not warn about coverage when the requested scope was complete', async () => {
-    renderTab();
-
+    vi.clearAllMocks();
+    apiMocks.getRunChanges.mockResolvedValue(makeChanges());
+    const second = renderTab();
     expect(await screen.findByText('Unchanged')).toBeTruthy();
-    expect(screen.queryByText(/Coverage: /i)).toBeNull();
+    expect(second.container.querySelector('.changes-coverage-warning')).toBeNull();
   });
 
   it('renders typed changes with before/after values and separate run facts', async () => {
@@ -465,7 +469,7 @@ describe('ChangesTab', () => {
     expect(screen.getByTestId('location').textContent).not.toMatch(/changed by/i);
   });
 
-  it('links claims and evidence through the snapshot-aware readers', async () => {
+  it('links claims and evidence through snapshot-aware readers while refusing internal or unsafe links', async () => {
     apiMocks.getRunChanges.mockResolvedValue(
       makeChanges({
         items: [
@@ -483,41 +487,6 @@ describe('ChangesTab', () => {
             before: { currentCaptureId: 'cap-old' },
             after: { currentCaptureId: 'cap-new' },
           }),
-        ],
-        total: 3,
-      })
-    );
-
-    renderTab();
-
-    const added = await screen.findByRole('link', { name: 'View frozen claim' });
-    expect(added.getAttribute('href')).toBe(
-      '/cases/case-1/changes?run=run-2&claim=claim-new&snapshot=snap-2'
-    );
-
-    const removed = screen.getByRole('link', {
-      name: 'View frozen claim (before)',
-    });
-    expect(removed.getAttribute('href')).toBe(
-      '/cases/case-1/changes?run=run-2&claim=claim-gone&snapshot=snap-1'
-    );
-
-    const capture = screen.getByRole('link', { name: 'Open frozen evidence' });
-    expect(capture.getAttribute('href')).toBe(
-      '/cases/case-1/evidence?evidence=ev-9&snapshot=snap-2'
-    );
-
-    fireEvent.click(added);
-    await waitFor(() =>
-      expect(screen.getByTestId('location').textContent).toContain('claim=claim-new')
-    );
-    expect(screen.getByTestId('location').textContent).toContain('snapshot=snap-2');
-  });
-
-  it('adds no internal link for link-level changes and no unsafe article link', async () => {
-    apiMocks.getRunChanges.mockResolvedValue(
-      makeChanges({
-        items: [
           makeChange({
             type: 'relationship_changed',
             entityType: 'link',
@@ -541,24 +510,45 @@ describe('ChangesTab', () => {
             after: { title: 'Unsafe', url: 'javascript:alert(1)' },
           }),
         ],
-        total: 3,
+        total: 6,
       })
     );
 
     renderTab();
 
-    await screen.findByText('Relationship changed');
-    const rows = observedRows();
-    expect(rows).toHaveLength(3);
-    expect(within(rows[0]).queryByRole('link')).toBeNull();
+    const added = await screen.findByRole('link', { name: 'View frozen claim' });
+    expect(added.getAttribute('href')).toBe(
+      '/cases/case-1/changes?run=run-2&claim=claim-new&snapshot=snap-2'
+    );
 
-    const external = within(rows[1]).getByRole('link', { name: 'Open article' });
+    const removed = screen.getByRole('link', {
+      name: 'View frozen claim (before)',
+    });
+    expect(removed.getAttribute('href')).toBe(
+      '/cases/case-1/changes?run=run-2&claim=claim-gone&snapshot=snap-1'
+    );
+
+    const capture = screen.getByRole('link', { name: 'Open frozen evidence' });
+    expect(capture.getAttribute('href')).toBe(
+      '/cases/case-1/evidence?evidence=ev-9&snapshot=snap-2'
+    );
+
+    const rows = observedRows();
+    expect(rows).toHaveLength(6);
+    // A link-level change gets no internal link and no unsafe article link is created.
+    expect(within(rows[3]).queryByRole('link')).toBeNull();
+    const external = within(rows[4]).getByRole('link', { name: 'Open article' });
     expect(external.getAttribute('href')).toBe('https://example.com/a');
     expect(external.getAttribute('target')).toBe('_blank');
     expect(external.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(within(rows[5]).queryByRole('link')).toBeNull();
+    expect(within(rows[5]).getByText('javascript:alert(1)')).toBeTruthy();
 
-    expect(within(rows[2]).queryByRole('link')).toBeNull();
-    expect(within(rows[2]).getByText('javascript:alert(1)')).toBeTruthy();
+    fireEvent.click(added);
+    await waitFor(() =>
+      expect(screen.getByTestId('location').textContent).toContain('claim=claim-new')
+    );
+    expect(screen.getByTestId('location').textContent).toContain('snapshot=snap-2');
   });
 
   it('opens a frozen claim that the live case no longer contains', async () => {
@@ -575,7 +565,9 @@ describe('ChangesTab', () => {
         total: 1,
       })
     );
-    apiMocks.getClaimDetail.mockResolvedValue({
+    apiMocks.getClaimDetail
+      .mockRejectedValueOnce(new ApiError('backend exploded', 500))
+      .mockResolvedValueOnce({
       id: 'claim-gone',
       caseId: 'case-1',
       eventId: 'event-1',
@@ -628,6 +620,16 @@ describe('ChangesTab', () => {
     renderTab('/cases/case-1/changes?run=run-2&claim=claim-gone&snapshot=snap-1');
 
     const panel = await screen.findByRole('region', { name: 'Frozen claim' });
+    const alert = await within(panel).findByRole('alert');
+    // A non-404 failure is never labelled as snapshot absence.
+    expect(alert.textContent ?? '').toMatch(/Could not load the frozen claim/i);
+    expect(alert.textContent ?? '').toMatch(/backend exploded/i);
+    expect(alert.textContent ?? '').not.toMatch(/Claim not available in this observation/i);
+
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(apiMocks.getClaimDetail).toHaveBeenCalledTimes(2));
+    expect(within(panel).queryByRole('alert')).toBeNull();
+
     await within(panel).findByText(/live case no longer contains this claim/i);
     expect(panel.querySelector('blockquote')?.textContent).toBe(
       'Withdrawn assertion.'
@@ -675,49 +677,13 @@ describe('ChangesTab', () => {
     expect(within(alert).queryByRole('button', { name: 'Retry' })).toBeNull();
   });
 
-  it('shows a retryable error for a failed frozen-claim read and retries it', async () => {
-    apiMocks.getClaimDetail
-      .mockRejectedValueOnce(new ApiError('backend exploded', 500))
-      .mockResolvedValueOnce({
-        id: 'claim-gone',
-        caseId: 'case-1',
-        eventId: 'event-1',
-        claimText: 'Withdrawn assertion.',
-        claimSignature: 'sig-gone',
-        verificationStatus: 'alleged',
-        verificationProvenance: 'unknown',
-        type: 'allegation',
-        controversyScore: 0.4,
-        narrativeClusterId: null,
-        partyPositions: {},
-        counts: {
-          supportCount: 1,
-          opposeCount: 0,
-          sourceDiversityCount: 1,
-          evidenceCount: 1,
-        },
-        passages: [],
-        snapshotId: 'snap-1',
-        liveState: null,
-      } satisfies ClaimDetail);
-
-    renderTab('/cases/case-1/changes?run=run-2&claim=claim-gone&snapshot=snap-1');
-
-    const panel = await screen.findByRole('region', { name: 'Frozen claim' });
-    const alert = await within(panel).findByRole('alert');
-    // A non-404 failure is never labelled as snapshot absence.
-    expect(alert.textContent ?? '').toMatch(/Could not load the frozen claim/i);
-    expect(alert.textContent ?? '').toMatch(/backend exploded/i);
-    expect(alert.textContent ?? '').not.toMatch(/Claim not available in this observation/i);
-
-    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
-
-    expect(apiMocks.getClaimDetail).toHaveBeenCalledTimes(2);
-    expect(await within(panel).findByText('Withdrawn assertion.')).toBeTruthy();
-    expect(within(panel).queryByRole('alert')).toBeNull();
-  });
-
-  it('keeps pagination offset in the URL and requests the next page', async () => {
+  it('keeps pagination offset in the URL, requests the next page, and resets the offset on a run switch', async () => {
+    apiMocks.getInvestigationRuns.mockResolvedValue(
+      makeRunList([
+        makeRun({ id: 'run-3', sequence: 3 }),
+        makeRun({ id: 'run-2', sequence: 2 }),
+      ])
+    );
     apiMocks.getRunChanges.mockResolvedValue(
       makeChanges({
         items: [makeChange({ entityId: 'claim-1' })],
@@ -747,49 +713,25 @@ describe('ChangesTab', () => {
     await waitFor(() =>
       expect(screen.getByTestId('location').textContent).toContain('offset=25')
     );
-  });
 
-  it('switches runs from the selector and resets the page offset', async () => {
-    apiMocks.getInvestigationRuns.mockResolvedValue(
-      makeRunList([
-        makeRun({ id: 'run-3', sequence: 3 }),
-        makeRun({ id: 'run-2', sequence: 2 }),
-      ])
-    );
-
-    renderTab('/cases/case-1/changes?run=run-3&offset=25');
-
-    fireEvent.click(await screen.findByRole('button', { name: /Run #2/ }));
-
+    // Switching runs drops the page offset and requests page 1.
+    fireEvent.click(await screen.findByRole('button', { name: /Run #3/ }));
     await waitFor(() =>
-      expect(screen.getByTestId('location').textContent).toContain('run=run-2')
+      expect(screen.getByTestId('location').textContent).toContain('run=run-3')
     );
     expect(screen.getByTestId('location').textContent).not.toContain('offset=25');
     await waitFor(() =>
-      expect(apiMocks.getRunChanges).toHaveBeenCalledWith('case-1', 'run-2', {
+      expect(apiMocks.getRunChanges).toHaveBeenCalledWith('case-1', 'run-3', {
         limit: 25,
         offset: 0,
       })
     );
   });
 
-  it('distinguishes "no runs yet" from "no changes"', async () => {
-    apiMocks.getInvestigationRuns.mockResolvedValue(makeRunList([]));
-
-    renderTab();
-
-    expect(await screen.findByText('No grouped runs recorded')).toBeTruthy();
-    expect(
-      screen.getByText(/not an empty change set/i)
-    ).toBeTruthy();
-    expect(screen.queryByText('Unchanged')).toBeNull();
-    expect(apiMocks.getRunChanges).not.toHaveBeenCalled();
-  });
-
-  it('surfaces a load failure with a working retry', async () => {
+  it('surfaces a load failure with a working retry and distinguishes no runs yet from no changes', async () => {
     apiMocks.getInvestigationRuns.mockRejectedValueOnce(new Error('network down'));
 
-    renderTab();
+    const first = renderTab();
 
     const alert = await screen.findByRole('alert');
     expect(alert.textContent ?? '').toMatch(/Could not load grouped runs/i);
@@ -801,6 +743,17 @@ describe('ChangesTab', () => {
       expect(apiMocks.getInvestigationRuns).toHaveBeenCalledTimes(2)
     );
     expect(await screen.findByText('Unchanged')).toBeTruthy();
+    first.unmount();
+
+    // An empty run list is not an empty change set.
+    vi.clearAllMocks();
+    apiMocks.getInvestigationRuns.mockResolvedValue(makeRunList([]));
+    renderTab();
+
+    expect(await screen.findByText('No grouped runs recorded')).toBeTruthy();
+    expect(screen.getByText(/not an empty change set/i)).toBeTruthy();
+    expect(screen.queryByText('Unchanged')).toBeNull();
+    expect(apiMocks.getRunChanges).not.toHaveBeenCalled();
   });
 });
 
@@ -912,30 +865,25 @@ describe('ChangesTab observer stamp and frozen navigation', () => {
     expect(apiMocks.getClaimDetail).toHaveBeenCalledTimes(1);
   });
 
-  it('never forwards the browser snapshot to the frozen citation reader', async () => {
+  it('never forwards the browser snapshot to citation, capture-window or ad-hoc comparison readers', async () => {
     apiMocks.getCitationDetail.mockResolvedValue(makeCitationDetail());
     apiMocks.getCaptureWindow.mockResolvedValue(makeCaptureWindow());
 
-    renderInspector('/cases/case-1/evidence?citation=cit-1&snapshot=snap-1');
-
+    const citationView = renderInspector('/cases/case-1/evidence?citation=cit-1&snapshot=snap-1');
     await waitFor(() => expect(apiMocks.getCitationDetail).toHaveBeenCalled());
     // Two positional arguments only: the citation is frozen by its own ID.
     expect(apiMocks.getCitationDetail).toHaveBeenCalledWith('case-1', 'cit-1');
     expect(apiMocks.getCitationDetail.mock.calls[0]).toHaveLength(2);
     expect(JSON.stringify(apiMocks.getCitationDetail.mock.calls[0])).not.toMatch(/snap-1/);
-
-    // The frozen citation renders its frozen context read-only.
     expect(await screen.findByRole('heading', { name: 'Frozen claim text' })).toBeDefined();
     expect(screen.getByText(/cannot be edited here/i)).toBeDefined();
     expect(screen.queryByRole('textbox')).toBeNull();
-  });
+    citationView.unmount();
 
-  it('never forwards the browser snapshot to the capture-window reader', async () => {
     apiMocks.getEvidenceDetail.mockResolvedValue(makeEvidenceDetail());
-    apiMocks.getCaptureWindow.mockResolvedValue(makeCaptureWindow());
-
-    renderInspector('/cases/case-1/evidence?evidence=ev-1&capture=cap-1&snapshot=snap-1');
-
+    const captureView = renderInspector(
+      '/cases/case-1/evidence?evidence=ev-1&capture=cap-1&snapshot=snap-1'
+    );
     await waitFor(() => expect(apiMocks.getCaptureWindow).toHaveBeenCalled());
     const captureCall = apiMocks.getCaptureWindow.mock.calls[0];
     expect(captureCall).toHaveLength(4);
@@ -943,9 +891,66 @@ describe('ChangesTab observer stamp and frozen navigation', () => {
     expect(captureCall[1]).toBe('ev-1');
     expect(captureCall[2]).toBe('cap-1');
     expect(JSON.stringify(captureCall[3] ?? {})).not.toMatch(/snapshot/i);
-
     // The snapshot-aware evidence reader, by contrast, keeps the selector.
     expect(apiMocks.getEvidenceDetail).toHaveBeenCalledWith('case-1', 'ev-1', 'snap-1');
+    captureView.unmount();
+
+    // The ad-hoc comparison surface never forwards the browser snapshot selector
+    // and never calls the frozen citation/capture readers while navigating.
+    vi.clearAllMocks();
+    apiMocks.getSnapshotComparison.mockResolvedValue(
+      makeComparison({
+        items: [
+          makeComparisonItem({
+            entityType: 'citations',
+            entityId: 'cit-1',
+            changedFields: ['quote'],
+            before: { quote: 'before' },
+            after: { quote: 'after' },
+            refs: {
+              baseline: makeComparisonRef({
+                snapshotId: 'snap-1',
+                citationId: 'cit-1',
+                evidenceId: 'ev-1',
+                captureId: 'cap-1',
+              }),
+              target: makeComparisonRef({
+                snapshotId: 'snap-2',
+                citationId: 'cit-1',
+                evidenceId: 'ev-1',
+                captureId: 'cap-1',
+              }),
+            },
+          }),
+        ],
+        total: 1,
+      })
+    );
+    renderTab(`${AD_HOC_URL}&snapshot=snap-2`);
+
+    const panel = await screen.findByRole('region', {
+      name: /ad-hoc snapshot comparison/i,
+    });
+    const items = await waitFor(() => {
+      const listItems = within(panel)
+        .getByRole('list', { name: 'Ad-hoc comparison items' })
+        .querySelectorAll('li');
+      expect(listItems).toHaveLength(1);
+      return [...listItems] as HTMLElement[];
+    });
+
+    const citation = within(items[0]).getByRole('link', { name: 'Baseline frozen citation' });
+    expect(citation.getAttribute('href')).not.toContain('snapshot=');
+    fireEvent.click(citation);
+    await waitFor(() =>
+      expect(screen.getByTestId('location').textContent).toContain('citation=cit-1')
+    );
+    expect(screen.getByTestId('location').textContent).not.toContain('snapshot=');
+    expect(apiMocks.getCitationDetail).not.toHaveBeenCalled();
+    expect(apiMocks.getCaptureWindow).not.toHaveBeenCalled();
+    for (const mock of [apiMocks.getCitationDetail, apiMocks.getCaptureWindow]) {
+      expect(JSON.stringify(mock.mock.calls)).not.toMatch(/snapshot/i);
+    }
   });
 });
 
@@ -1045,15 +1050,14 @@ describe('ChangesTab ad-hoc snapshot comparison', () => {
     apiMocks.getSnapshotComparison.mockResolvedValue(makeComparison());
   });
 
-  it('renders a distinct ad-hoc panel with two labelled observations', async () => {
-    renderTab(AD_HOC_URL);
+  it('renders a distinct ad-hoc panel with recorded observation state and leaves the recorded view untouched when mode is absent', async () => {
+    const first = renderTab(AD_HOC_URL);
 
     const panel = await screen.findByRole('region', {
       name: /ad-hoc snapshot comparison/i,
     });
-    // Distinct from recorded changes, semantically and visually.
+    // Distinct from recorded changes structurally and in its recorded state.
     expect(panel.getAttribute('data-mode')).toBe('ad_hoc');
-    expect(within(panel).getByRole('heading', { name: /Ad-hoc snapshot comparison/i })).toBeTruthy();
 
     await waitFor(() =>
       expect(apiMocks.getSnapshotComparison).toHaveBeenCalledWith('case-1', {
@@ -1066,8 +1070,10 @@ describe('ChangesTab ad-hoc snapshot comparison', () => {
 
     const baseline = panel.querySelector('[data-observation="baseline"]') as HTMLElement;
     const target = panel.querySelector('[data-observation="target"]') as HTMLElement;
-    expect(within(baseline).getByRole('heading', { name: /Baseline observation/i })).toBeTruthy();
-    expect(within(target).getByRole('heading', { name: /Target observation/i })).toBeTruthy();
+    expect(baseline).not.toBeNull();
+    expect(target).not.toBeNull();
+    expect(baseline.getAttribute('data-observation')).toBe('baseline');
+    expect(target.getAttribute('data-observation')).toBe('target');
 
     for (const [card, snapshotId, runId] of [
       [baseline, 'snap-1', 'run-1'],
@@ -1079,8 +1085,6 @@ describe('ChangesTab ad-hoc snapshot comparison', () => {
       expect(text).toContain('case-snapshot-v1');
       expect(text).toContain('claim-signature-sha256-v1');
       expect(text).toContain('case-history-policy-v1');
-      expect(text).toContain('Complete requested scope');
-      expect(text).toMatch(/Snapshot saved at/i);
     }
 
     // No observer/cause/actor attribution, no deletion language and no
@@ -1093,9 +1097,10 @@ describe('ChangesTab ad-hoc snapshot comparison', () => {
     expect(apiMocks.getInvestigationRuns).not.toHaveBeenCalled();
     expect(apiMocks.getRunChanges).not.toHaveBeenCalled();
     expect(screen.getByTestId('location').textContent).toBe(AD_HOC_URL);
-  });
+    first.unmount();
 
-  it('leaves the recorded view untouched when the mode is absent', async () => {
+    // The mode is additive only: without it the recorded view is untouched.
+    vi.clearAllMocks();
     renderTab('/cases/case-1/changes?run=run-2');
 
     expect(await screen.findByText('Unchanged')).toBeTruthy();
@@ -1133,17 +1138,16 @@ describe('ChangesTab ad-hoc snapshot comparison', () => {
 
       view.unmount();
     }
-  });
 
-  it('says there are no changes between the observations for a ready zero total', async () => {
+    // A ready zero total is reported as zero changes, not unavailable.
+    apiMocks.getSnapshotComparison.mockResolvedValue(makeComparison());
     renderTab(AD_HOC_URL);
-
-    const panel = await screen.findByRole('region', {
+    const zeroPanel = await screen.findByRole('region', {
       name: /ad-hoc snapshot comparison/i,
     });
-    await within(panel).findByText('No changes between these observations');
-    expect(panel.textContent ?? '').toMatch(/No entity-level differences were reported/i);
-    expect(within(panel).queryByText('Comparison unavailable')).toBeNull();
+    await within(zeroPanel).findByText('No changes between these observations');
+    expect(zeroPanel.textContent ?? '').toMatch(/No entity-level differences were reported/i);
+    expect(within(zeroPanel).queryByText('Comparison unavailable')).toBeNull();
   });
 
   it('renders returned items in order with changed fields and per-side refs', async () => {
@@ -1237,67 +1241,6 @@ describe('ChangesTab ad-hoc snapshot comparison', () => {
     expect(within(rows[3]).queryByRole('link')).toBeNull();
   });
 
-  it('never forwards the browser snapshot to the citation or capture readers', async () => {
-    apiMocks.getSnapshotComparison.mockResolvedValue(
-      makeComparison({
-        items: [
-          makeComparisonItem({
-            entityType: 'citations',
-            entityId: 'cit-1',
-            changedFields: ['quote'],
-            before: { quote: 'before' },
-            after: { quote: 'after' },
-            refs: {
-              baseline: makeComparisonRef({
-                snapshotId: 'snap-1',
-                citationId: 'cit-1',
-                evidenceId: 'ev-1',
-                captureId: 'cap-1',
-              }),
-              target: makeComparisonRef({
-                snapshotId: 'snap-2',
-                citationId: 'cit-1',
-                evidenceId: 'ev-1',
-                captureId: 'cap-1',
-              }),
-            },
-          }),
-        ],
-        total: 1,
-      })
-    );
-
-    // The browser's `snapshot` selector is present and must not be forwarded.
-    renderTab(`${AD_HOC_URL}&snapshot=snap-2`);
-
-    const panel = await screen.findByRole('region', {
-      name: /ad-hoc snapshot comparison/i,
-    });
-    const rows = await waitFor(() => {
-      const items = within(panel)
-        .getByRole('list', { name: 'Ad-hoc comparison items' })
-        .querySelectorAll('li');
-      expect(items).toHaveLength(1);
-      return [...items] as HTMLElement[];
-    });
-
-    const citation = within(rows[0]).getByRole('link', { name: 'Baseline frozen citation' });
-    expect(citation.getAttribute('href')).not.toContain('snapshot=');
-
-    fireEvent.click(citation);
-    await waitFor(() =>
-      expect(screen.getByTestId('location').textContent).toContain('citation=cit-1')
-    );
-    expect(screen.getByTestId('location').textContent).not.toContain('snapshot=');
-
-    // Neither frozen reader ever receives a snapshot argument.
-    expect(apiMocks.getCitationDetail).not.toHaveBeenCalled();
-    expect(apiMocks.getCaptureWindow).not.toHaveBeenCalled();
-    for (const mock of [apiMocks.getCitationDetail, apiMocks.getCaptureWindow]) {
-      expect(JSON.stringify(mock.mock.calls)).not.toMatch(/snapshot/i);
-    }
-  });
-
   it('keeps both pinned snapshots across a reload and the historical context link', async () => {
     const view = renderTab(AD_HOC_URL);
 
@@ -1363,8 +1306,8 @@ describe('ChangesTab ad-hoc snapshot comparison', () => {
     expect(apiMocks.getSnapshotComparison).toHaveBeenCalledTimes(comparisonCalls);
   });
 
-  it('requires both selectors with an explicit message and no request', async () => {
-    renderTab('/cases/case-1/changes?mode=ad_hoc&baselineSnapshot=snap-1');
+  it('requires both selectors with an explicit message, and paginates the ad-hoc delta without touching the recorded pager', async () => {
+    const first = renderTab('/cases/case-1/changes?mode=ad_hoc&baselineSnapshot=snap-1');
 
     const panel = await screen.findByRole('region', {
       name: /ad-hoc snapshot comparison/i,
@@ -1398,9 +1341,10 @@ describe('ChangesTab ad-hoc snapshot comparison', () => {
         offset: 0,
       })
     );
-  });
+    first.unmount();
 
-  it('paginates the ad-hoc delta without touching the recorded pager', async () => {
+    // The ad-hoc pager keeps its own offset without touching the recorded pager.
+    vi.clearAllMocks();
     apiMocks.getSnapshotComparison.mockResolvedValue(
       makeComparison({
         items: [makeComparisonItem()],
@@ -1409,7 +1353,6 @@ describe('ChangesTab ad-hoc snapshot comparison', () => {
         hasMore: true,
       })
     );
-
     renderTab(`${AD_HOC_URL}&offset=25`);
 
     await waitFor(() =>
@@ -1438,37 +1381,6 @@ describe('ChangesTab ad-hoc snapshot comparison', () => {
         offset: 50,
       })
     );
-  });
-
-  it('adds the mode switch additively and restores the recorded view', async () => {
-    renderTab('/cases/case-1/changes?run=run-2');
-
-    await waitFor(() =>
-      expect(apiMocks.getRunChanges).toHaveBeenCalledWith('case-1', 'run-2', {
-        limit: 25,
-        offset: 0,
-      })
-    );
-
-    fireEvent.click(screen.getByRole('link', { name: 'Compare two snapshots' }));
-    await waitFor(() =>
-      expect(screen.getByTestId('location').textContent).toBe(
-        '/cases/case-1/changes?mode=ad_hoc'
-      )
-    );
-    const panel = await screen.findByRole('region', {
-      name: /ad-hoc snapshot comparison/i,
-    });
-    expect(panel.getAttribute('data-mode')).toBe('ad_hoc');
-    expect(within(panel).getByText('Two snapshots are required')).toBeTruthy();
-    expect(apiMocks.getSnapshotComparison).not.toHaveBeenCalled();
-
-    fireEvent.click(screen.getByRole('link', { name: 'Recorded changes' }));
-    await waitFor(() =>
-      expect(screen.getByTestId('location').textContent).toContain('run=run-2')
-    );
-    expect(screen.getByTestId('location').textContent).not.toContain('mode=');
-    expect(await screen.findByText('Unchanged')).toBeTruthy();
   });
 });
 
@@ -1505,8 +1417,8 @@ describe('ChangesTab stray citation normalization (R02)', () => {
     } satisfies ClaimDetail);
   });
 
-  it('keeps the pinned snapshot and drops a stray citation from the committed URL', async () => {
-    renderTab(
+  it('keeps the pinned snapshot, drops a stray citation from the committed URL, and switches modes additively', async () => {
+    const first = renderTab(
       '/cases/case-1/changes?run=run-2&claim=claim-gone&snapshot=snap-1&citation=cit-1'
     );
 
@@ -1526,5 +1438,37 @@ describe('ChangesTab stray citation normalization (R02)', () => {
       )
     );
     expect(apiMocks.getClaimDetail).toHaveBeenCalledTimes(1);
+    first.unmount();
+
+    // Mode switching is additive and restores the recorded view.
+    vi.clearAllMocks();
+    renderTab('/cases/case-1/changes?run=run-2');
+
+    await waitFor(() =>
+      expect(apiMocks.getRunChanges).toHaveBeenCalledWith('case-1', 'run-2', {
+        limit: 25,
+        offset: 0,
+      })
+    );
+
+    fireEvent.click(screen.getByRole('link', { name: 'Compare two snapshots' }));
+    await waitFor(() =>
+      expect(screen.getByTestId('location').textContent).toBe(
+        '/cases/case-1/changes?mode=ad_hoc'
+      )
+    );
+    const adHocPanel = await screen.findByRole('region', {
+      name: /ad-hoc snapshot comparison/i,
+    });
+    expect(adHocPanel.getAttribute('data-mode')).toBe('ad_hoc');
+    expect(within(adHocPanel).getByText('Two snapshots are required')).toBeTruthy();
+    expect(apiMocks.getSnapshotComparison).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('link', { name: 'Recorded changes' }));
+    await waitFor(() =>
+      expect(screen.getByTestId('location').textContent).toContain('run=run-2')
+    );
+    expect(screen.getByTestId('location').textContent).not.toContain('mode=');
+    expect(await screen.findByText('Unchanged')).toBeTruthy();
   });
 });

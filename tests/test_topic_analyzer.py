@@ -1,5 +1,7 @@
 """Unit tests for topic analyzer module."""
 
+from unittest.mock import AsyncMock, patch
+
 import pytest
 
 from src.ai.topic_analyzer import TopicAnalyzer
@@ -34,26 +36,40 @@ class TestTopicAnalyzer:
 
     @pytest.mark.asyncio
     async def test_detect_conflict_returns_string(self, analyzer):
-        """Test that conflict detection returns a string."""
-        # Just test that it runs and returns a string (actual LLM call)
-        # In CI/test environment without API key, it will use default
-        result = await analyzer.detect_conflict("Test topic")
+        """Conflict detection normalises the model reply and defaults honestly."""
+        with patch(
+            "src.ai.topic_analyzer.call_llm", new_callable=AsyncMock
+        ) as mock_llm:
+            mock_llm.return_value = "  Ukraine_War \n"
+            result = await analyzer.detect_conflict("Test topic")
+            assert result == "ukraine_war"
 
-        assert isinstance(result, str)
-        assert result in ["gaza_war", "ukraine_war", "iran_war"]
+            mock_llm.return_value = "not-a-conflict"
+            assert await analyzer.detect_conflict("Test topic") == "gaza_war"
+
+            mock_llm.side_effect = Exception("LLM unavailable")
+            result = await analyzer.detect_conflict("Test topic")
+            assert result == "gaza_war"
 
     @pytest.mark.asyncio
     async def test_generate_search_queries_returns_list(self, analyzer):
-        """Test that query generation returns a list."""
-        result = await analyzer.generate_search_queries(
-            "Test topic",
-            "gaza_war"
-        )
+        """Query generation returns the model queries or the topic fallback."""
+        with patch(
+            "src.ai.topic_analyzer.call_structured_llm", new_callable=AsyncMock
+        ) as mock_structured:
+            mock_structured.return_value = {
+                "output": {"queries": ["Gaza ceasefire", "Hamas truce"]}
+            }
+            result = await analyzer.generate_search_queries(
+                "Test topic", "gaza_war"
+            )
+            assert result == ["Gaza ceasefire", "Hamas truce"]
 
-        assert isinstance(result, list)
-        # Should return at least the original topic as fallback
-        assert len(result) >= 1
-        assert all(isinstance(q, str) for q in result)
+            mock_structured.side_effect = Exception("LLM unavailable")
+            fallback = await analyzer.generate_search_queries(
+                "Test topic", "gaza_war"
+            )
+            assert fallback == ["Test topic"]
 
     @pytest.mark.asyncio
     async def test_prioritize_sources_empty(self, analyzer):
@@ -68,39 +84,27 @@ class TestTopicAnalyzer:
 
     @pytest.mark.asyncio
     async def test_prioritize_sources_returns_list(self, analyzer):
-        """Test that source prioritization returns a list."""
+        """Source prioritization scores, defaults and sorts deterministically."""
         sources = [
             {"name": "Source A", "url": "http://a.com"},
             {"name": "Source B", "url": "http://b.com"},
+            {"name": "Source C", "url": "http://c.com"},
         ]
 
-        result = await analyzer.prioritize_sources(
-            "Test topic",
-            "gaza_war",
-            sources
-        )
+        with patch(
+            "src.ai.topic_analyzer.call_structured_llm", new_callable=AsyncMock
+        ) as mock_structured:
+            mock_structured.return_value = {
+                "output": {"scores": {"Source A": 0.2, "Source B": 0.9}}
+            }
+            result = await analyzer.prioritize_sources(
+                "Test topic", "gaza_war", sources
+            )
 
-        assert isinstance(result, list)
-        assert len(result) == 2
-        assert all("relevance_score" in s for s in result)
-
-    @pytest.mark.asyncio
-    async def test_extract_date_range_returns_tuple_or_none(self, analyzer):
-        """Test that date range extraction returns tuple or None."""
-        result = await analyzer.extract_date_range("Test topic")
-
-        # Should be None or a tuple
-        assert result is None or isinstance(result, tuple)
-
-    @pytest.mark.asyncio
-    async def test_extract_date_range_with_explicit_date(self, analyzer):
-        """Test date range extraction with date in topic."""
-        result = await analyzer.extract_date_range(
-            "Gaza ceasefire October 2024"
-        )
-
-        # May return None or tuple depending on LLM
-        assert result is None or isinstance(result, tuple)
-        if result:
-            assert len(result) == 2
-            assert all(isinstance(d, str) for d in result)
+        assert [source["name"] for source in result] == [
+            "Source B",
+            "Source C",
+            "Source A",
+        ]
+        assert [source["relevance_score"] for source in result] == [0.9, 0.5, 0.2]
+        assert all(source["url"].startswith("http://") for source in result)

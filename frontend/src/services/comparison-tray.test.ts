@@ -153,41 +153,66 @@ describe('comparison tray case and context scoping', () => {
     ]);
   });
 
-  it('clears the draft on a historical-context change after a separate notice', () => {
-    addToComparisonTray('case-1', CURRENT, { evidenceId: 'ev-1' });
-    const historical = comparisonContextFromSearchParams(
-      new URLSearchParams('snapshot=snap-1')
-    );
+  const historicalContext = (snapshot: string) =>
+    comparisonContextFromSearchParams(new URLSearchParams(`snapshot=${snapshot}`));
 
-    expect(reconcileComparisonTrayContext('case-1', historical)).toBe('context');
-
-    const snapshotTray = getComparisonTray('case-1', historical);
-    expect(snapshotTray.entries).toHaveLength(0);
-    expect(snapshotTray.notice).toBe(TRAY_CONTEXT_NOTICE);
-  });
-
-  it('keeps the same draft when the case and context still match', () => {
-    addToComparisonTray('case-1', CURRENT, { evidenceId: 'ev-1' });
-
-    expect(reconcileComparisonTrayContext('case-1', CURRENT)).toBeNull();
-    expect(getComparisonTray('case-1', CURRENT).entries).toHaveLength(1);
-    expect(getComparisonTray('case-1', CURRENT).notice).toBeNull();
-  });
-
-  it('adopts an empty draft quietly, with no notice to explain', () => {
-    addToComparisonTray('case-1', CURRENT, { evidenceId: 'ev-1' });
-    removeFromComparisonTray('case-1', CURRENT, 'ev-1');
-
-    expect(reconcileComparisonTrayContext('case-2', CURRENT)).toBeNull();
-    expect(getComparisonTray('case-2', CURRENT).notice).toBeNull();
-  });
-
-  it('clears only on an explicit request or a scope change', () => {
-    addToComparisonTray('case-1', CURRENT, { evidenceId: 'ev-1' });
-    clearComparisonTray('case-1', CURRENT, 'Cleared by the operator.');
-    expect(getComparisonTray('case-1', CURRENT).entries).toHaveLength(0);
-    expect(getComparisonTray('case-1', CURRENT).notice).toBe('Cleared by the operator.');
-  });
+  it.each([
+    {
+      name: 'clears the draft on a historical-context change after a separate notice',
+      setup: () => {
+        addToComparisonTray('case-1', CURRENT, { evidenceId: 'ev-1' });
+      },
+      reconcile: () => reconcileComparisonTrayContext('case-1', historicalContext('snap-1')),
+      expectedReconcile: 'context',
+      read: () => getComparisonTray('case-1', historicalContext('snap-1')),
+      expectedEntries: 0,
+      expectedNotice: TRAY_CONTEXT_NOTICE,
+    },
+    {
+      name: 'keeps the same draft when the case and context still match',
+      setup: () => {
+        addToComparisonTray('case-1', CURRENT, { evidenceId: 'ev-1' });
+      },
+      reconcile: () => reconcileComparisonTrayContext('case-1', CURRENT),
+      expectedReconcile: null,
+      read: () => getComparisonTray('case-1', CURRENT),
+      expectedEntries: 1,
+      expectedNotice: null,
+    },
+    {
+      name: 'adopts an empty draft quietly, with no notice to explain',
+      setup: () => {
+        addToComparisonTray('case-1', CURRENT, { evidenceId: 'ev-1' });
+        removeFromComparisonTray('case-1', CURRENT, 'ev-1');
+      },
+      reconcile: () => reconcileComparisonTrayContext('case-2', CURRENT),
+      expectedReconcile: null,
+      read: () => getComparisonTray('case-2', CURRENT),
+      expectedEntries: 0,
+      expectedNotice: null,
+    },
+    {
+      name: 'clears only on an explicit request or a scope change',
+      setup: () => {
+        addToComparisonTray('case-1', CURRENT, { evidenceId: 'ev-1' });
+        clearComparisonTray('case-1', CURRENT, 'Cleared by the operator.');
+      },
+      reconcile: null,
+      expectedReconcile: null,
+      read: () => getComparisonTray('case-1', CURRENT),
+      expectedEntries: 0,
+      expectedNotice: 'Cleared by the operator.',
+    },
+  ])(
+    '$name',
+    ({ setup, reconcile, expectedReconcile, read, expectedEntries, expectedNotice }) => {
+      setup();
+      if (reconcile) expect(reconcile()).toBe(expectedReconcile);
+      const tray = read();
+      expect(tray.entries).toHaveLength(expectedEntries);
+      expect(tray.notice).toBe(expectedNotice);
+    }
+  );
 });
 
 describe('comparison tray session memory', () => {

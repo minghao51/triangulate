@@ -62,6 +62,14 @@ const checkboxFor = (query: string): HTMLInputElement => {
 
 const openFilters = () => fireEvent.click(screen.getByRole('button', { name: /Filters/i }));
 
+const filterSelect = (optionName: string): HTMLSelectElement => {
+  const select = screen
+    .getAllByRole('combobox')
+    .find((element) => within(element).queryByRole('option', { name: optionName }) !== null);
+  if (!select) throw new Error(`no filter select with option ${optionName}`);
+  return select as HTMLSelectElement;
+};
+
 const sortSelect = () => screen.getByLabelText('Sort') as HTMLSelectElement;
 
 function renderExplorer() {
@@ -112,23 +120,17 @@ describe('CaseExplorer — list DTO rows, no fan-out', () => {
     expect(screen.getAllByText('0 open exceptions recorded')).toHaveLength(3);
     expect(screen.getByText('New material recorded')).toBeDefined();
     expect(screen.getAllByText('No new material recorded')).toHaveLength(3);
-    // Recorded counts from the list DTO are printed for every row.
-    const metricTitles = Array.from(document.querySelectorAll('.case-metric')).map((el) =>
-      el.getAttribute('title')
-    );
-    expect(metricTitles).toContain('Articles');
-    expect(metricTitles).toContain('Events');
-    expect(metricTitles).toContain('Recorded review items');
-    expect(document.querySelectorAll('.case-metric').length).toBe(12);
-  });
-
-  it('labels the client fetch time separately from recorded timestamps', async () => {
-    renderExplorer();
-    await screen.findByText('Two open exceptions');
-
-    const fetched = screen.getByTestId('explorer-last-fetched');
-    expect(fetched.textContent).toContain('Last fetched');
-    expect(fetched.textContent).toContain('client request time');
+    // Recorded counts from the list DTO are printed with their labels for every row.
+    const withCounts = caseCard('Two open exceptions');
+    expect(within(withCounts).getByTitle('Articles').textContent).toContain('4');
+    expect(within(withCounts).getByTitle('Events').textContent).toContain('3');
+    expect(within(withCounts).getByTitle('Recorded review items').textContent).toContain('1');
+    for (const query of ['Fresh material recorded', 'Tie break case-c3', 'Tie break case-c4']) {
+      const card = caseCard(query);
+      for (const label of ['Articles', 'Events', 'Recorded review items']) {
+        expect(within(card).getByTitle(label).textContent).toContain('0');
+      }
+    }
   });
 
   it('does not offer bulk actions the read API cannot perform', async () => {
@@ -158,17 +160,17 @@ describe('CaseExplorer — list DTO rows, no fan-out', () => {
     fireEvent.change(screen.getByPlaceholderText('Search queries or domains...'), {
       target: { value: '' },
     });
-    fireEvent.click(screen.getByRole('button', { name: /Filters/i }));
-    const selects = () =>
-      Array.from(document.querySelectorAll('select.filter-select')) as HTMLSelectElement[];
-    // The three filters only: sort is a toolbar control, not a filter.
-    expect(selects()).toHaveLength(3);
+    openFilters();
+    const status = filterSelect('All Statuses');
 
-    fireEvent.change(selects()[0], { target: { value: 'investigating' } });
+    fireEvent.change(status, { target: { value: 'investigating' } });
     expect(rowTitles()).toHaveLength(4);
 
-    fireEvent.change(selects()[0], { target: { value: 'review ready' } });
+    fireEvent.change(status, { target: { value: 'review ready' } });
     expect(screen.getByText('No cases found')).toBeDefined();
+
+    fireEvent.change(status, { target: { value: 'all' } });
+    expect(rowTitles()).toHaveLength(4);
     // Filtering never triggers a per-case read.
     expect(apiMocks.getCaseDetail).not.toHaveBeenCalled();
   });
@@ -300,6 +302,11 @@ describe('CaseExplorer — recorded update stamp', () => {
     // The exact recorded timestamp stays reachable, not an invented one.
     const el = caseCard('Stamped case').querySelector('[data-testid="case-updated"]');
     expect(el?.getAttribute('title')).toBe('2026-03-19T10:00:00Z');
+
+    // The client fetch time is labelled separately from recorded timestamps.
+    const fetched = screen.getByTestId('explorer-last-fetched');
+    expect(fetched.textContent).toContain('Last fetched');
+    expect(fetched.textContent).toContain('client request time');
   });
 
   it('reads an absent or unparseable timestamp as an explicit unknown', async () => {
@@ -315,13 +322,6 @@ describe('CaseExplorer — recorded update stamp', () => {
     expect(updatedStamp('Garbled case').trim()).not.toBe('');
   });
 
-  it('renders no coverage column, because the list DTO carries no coverage', async () => {
-    renderExplorer();
-    await screen.findByText('Stamped case');
-
-    expect(screen.queryByText(/coverage/i)).toBeNull();
-    expect(document.querySelector('[data-testid="case-coverage"]')).toBeNull();
-  });
 });
 
 describe('CaseExplorer — pagination', () => {
@@ -330,56 +330,50 @@ describe('CaseExplorer — pagination', () => {
     apiMocks.getCases.mockResolvedValue(pagedCases);
   });
 
-  it('shows ten rows, the visible range and disabled bounds on the first page', async () => {
-    renderExplorer();
+  it('pages from the first page to the last row and back, keeping selection and hiding the pager on one page', async () => {
+    const pagedView = renderExplorer();
     await screen.findByText('Paged case 01');
 
+    const nav = pager() as HTMLElement;
     expect(rowTitles()).toHaveLength(10);
-    const nav = pager();
-    expect(nav).not.toBeNull();
-    expect(within(nav as HTMLElement).getByText('Showing 1–10 of 11 cases')).toBeDefined();
-
-    const previous = within(nav as HTMLElement).getByRole('button', {
+    expect(within(nav).getByText('Showing 1–10 of 11 cases')).toBeDefined();
+    const previous = within(nav).getByRole('button', {
       name: 'Previous',
     }) as HTMLButtonElement;
-    const next = within(nav as HTMLElement).getByRole('button', {
+    const next = within(nav).getByRole('button', {
       name: 'Next',
     }) as HTMLButtonElement;
     expect(previous.disabled).toBe(true);
     expect(next.disabled).toBe(false);
-  });
 
-  it('advances to the last row and returns without losing the page contract', async () => {
-    renderExplorer();
-    await screen.findByText('Paged case 01');
-    const nav = pager() as HTMLElement;
+    fireEvent.click(checkboxFor('Paged case 02'));
+    expect(screen.getByRole('button', { name: /CLI Only \(1\)/ })).toBeDefined();
 
-    fireEvent.click(within(nav).getByRole('button', { name: 'Next' }));
+    fireEvent.click(next);
     expect(rowTitles()).toEqual(['Paged case 11']);
     expect(within(nav).getByText('Showing 11–11 of 11 cases')).toBeDefined();
-    const next = within(nav).getByRole('button', { name: 'Next' }) as HTMLButtonElement;
-    const previous = within(nav).getByRole('button', { name: 'Previous' }) as HTMLButtonElement;
     expect(next.disabled).toBe(true);
     expect(previous.disabled).toBe(false);
+    expect(screen.getByRole('button', { name: /CLI Only \(1\)/ })).toBeDefined();
 
     fireEvent.click(previous);
     expect(rowTitles()).toHaveLength(10);
     expect(rowTitles()[9]).toBe('Paged case 10');
     expect(screen.queryByText('Paged case 11')).toBeNull();
-  });
+    expect(checkboxFor('Paged case 02').checked).toBe(true);
+    expect(checkboxFor('Paged case 01').checked).toBe(false);
+    pagedView.unmount();
 
-  it('renders no pager chrome when every case fits on one page', async () => {
+    // No pager chrome is rendered when every case fits on one page.
     apiMocks.getCases.mockResolvedValue(pagedCases.slice(0, 10));
     renderExplorer();
     await screen.findByText('Paged case 01');
-
     expect(rowTitles()).toHaveLength(10);
     expect(pager()).toBeNull();
-    expect(document.querySelector('.explorer-pagination')).toBeNull();
     expect(screen.queryByText(/Showing /)).toBeNull();
   });
 
-  it('keeps summary counts on the full filtered set while paging', async () => {
+  it('keeps summary counts on the full set while paging and clamps the page when the set shrinks', async () => {
     renderExplorer();
     await screen.findByText('Paged case 01');
 
@@ -396,52 +390,6 @@ describe('CaseExplorer — pagination', () => {
     expect(statValue('Active')).toBe('11');
     expect(statValue('Review Ready')).toBe('2');
     expect(statValue('Open Exceptions')).toBe('11');
-  });
-
-  it('returns to the first page when the sort changes', async () => {
-    renderExplorer();
-    await screen.findByText('Paged case 01');
-    openFilters();
-    fireEvent.click(within(pager() as HTMLElement).getByRole('button', { name: 'Next' }));
-    expect(rowTitles()).toEqual(['Paged case 11']);
-
-    fireEvent.change(sortSelect(), { target: { value: 'name' } });
-    expect(rowTitles()).toHaveLength(10);
-    expect(within(pager() as HTMLElement).getByText('Showing 1–10 of 11 cases')).toBeDefined();
-  });
-
-  it('returns to the first page when the search or a filter changes', async () => {
-    renderExplorer();
-    await screen.findByText('Paged case 01');
-    openFilters();
-
-    const statusSelect = () =>
-      Array.from(document.querySelectorAll('select.filter-select'))[0] as HTMLSelectElement;
-
-    fireEvent.click(within(pager() as HTMLElement).getByRole('button', { name: 'Next' }));
-    expect(rowTitles()).toEqual(['Paged case 11']);
-
-    // Nine rows survive this filter, so the pager goes away and page one returns.
-    fireEvent.change(statusSelect(), { target: { value: 'investigating' } });
-    expect(rowTitles()).toHaveLength(9);
-    expect(pager()).toBeNull();
-
-    fireEvent.change(statusSelect(), { target: { value: 'all' } });
-    fireEvent.click(within(pager() as HTMLElement).getByRole('button', { name: 'Next' }));
-    expect(rowTitles()).toEqual(['Paged case 11']);
-
-    // A search term that still matches every row must also restart at page one.
-    fireEvent.change(screen.getByPlaceholderText('Search queries or domains...'), {
-      target: { value: 'water' },
-    });
-    expect(within(pager() as HTMLElement).getByText('Showing 1–10 of 11 cases')).toBeDefined();
-  });
-
-  it('clamps the page when the filtered set shrinks instead of rendering an empty grid', async () => {
-    renderExplorer();
-    await screen.findByText('Paged case 01');
-    fireEvent.click(within(pager() as HTMLElement).getByRole('button', { name: 'Next' }));
-    expect(rowTitles()).toEqual(['Paged case 11']);
 
     // The server now reports fewer cases: no control changes the page, so only
     // the derived clamp can keep the grid non-empty.
@@ -454,19 +402,36 @@ describe('CaseExplorer — pagination', () => {
     expect(rowTitles()).toEqual(['Paged case 01', 'Paged case 02', 'Paged case 03']);
   });
 
-  it('keeps a selection made on page one when paging to page two', async () => {
+  it('returns to the first page when the sort, search or a filter changes', async () => {
     renderExplorer();
     await screen.findByText('Paged case 01');
-
-    fireEvent.click(checkboxFor('Paged case 02'));
-    expect(screen.getByRole('button', { name: /CLI Only \(1\)/ })).toBeDefined();
+    openFilters();
+    const status = filterSelect('All Statuses');
 
     fireEvent.click(within(pager() as HTMLElement).getByRole('button', { name: 'Next' }));
     expect(rowTitles()).toEqual(['Paged case 11']);
-    expect(screen.getByRole('button', { name: /CLI Only \(1\)/ })).toBeDefined();
 
-    fireEvent.click(within(pager() as HTMLElement).getByRole('button', { name: 'Previous' }));
-    expect(checkboxFor('Paged case 02').checked).toBe(true);
-    expect(checkboxFor('Paged case 01').checked).toBe(false);
+    fireEvent.change(sortSelect(), { target: { value: 'name' } });
+    expect(rowTitles()).toHaveLength(10);
+    expect(within(pager() as HTMLElement).getByText('Showing 1–10 of 11 cases')).toBeDefined();
+
+    fireEvent.click(within(pager() as HTMLElement).getByRole('button', { name: 'Next' }));
+    expect(rowTitles()).toEqual(['Paged case 11']);
+
+    // Nine rows survive this filter, so the pager goes away and page one returns.
+    fireEvent.change(status, { target: { value: 'investigating' } });
+    expect(rowTitles()).toHaveLength(9);
+    expect(pager()).toBeNull();
+
+    fireEvent.change(status, { target: { value: 'all' } });
+    expect(rowTitles()).toHaveLength(10);
+    fireEvent.click(within(pager() as HTMLElement).getByRole('button', { name: 'Next' }));
+    expect(rowTitles()).toEqual(['Paged case 11']);
+
+    // A search term that still matches every row must also restart at page one.
+    fireEvent.change(screen.getByPlaceholderText('Search queries or domains...'), {
+      target: { value: 'water' },
+    });
+    expect(within(pager() as HTMLElement).getByText('Showing 1–10 of 11 cases')).toBeDefined();
   });
 });

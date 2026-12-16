@@ -6,13 +6,18 @@ import { Link, MemoryRouter, Route, Routes, useLocation, useParams } from 'react
 import ClaimsTab from './ClaimsTab';
 import EvidenceTab from './EvidenceTab';
 import ExceptionsTab from './ExceptionsTab';
-import type { Claim, Evidence } from '../../types/backend-models';
+import PartiesTab from './PartiesTab';
+import RunHistoryTab from './RunHistoryTab';
+import type { Claim, Evidence, Party, RunHistoryItem } from '../../types/backend-models';
 
 const apiMocks = vi.hoisted(() => ({
   getClaimsOverviewForCase: vi.fn(),
   getEvidenceForCase: vi.fn(),
   getExceptionsForCase: vi.fn(),
   submitExceptionAction: vi.fn(),
+  getPartiesForCase: vi.fn(),
+  getRunHistoryForCase: vi.fn(),
+  getInvestigationRuns: vi.fn(),
 }));
 
 vi.mock('../../services/api', () => apiMocks);
@@ -44,6 +49,32 @@ const makeEvidence = (overrides: Partial<Evidence>): Evidence => ({
   requiresHumanReview: false,
   linkedClaims: ['claim-1'],
   verificationChecks: [],
+  ...overrides,
+});
+
+const makeParty = (id: string): Party => ({
+  id,
+  name: `Party ${id}`,
+  aliases: [],
+  description: 'Recorded party description',
+  overallStance: 'neutral',
+  isModelInferred: false,
+  associatedClaimsCount: 1,
+  investigationData: null,
+  claimsSupported: 1,
+  claimsContested: 0,
+});
+
+const makeRun = (id: string, overrides: Partial<RunHistoryItem> = {}): RunHistoryItem => ({
+  id,
+  stage: 'RETRIEVE',
+  model: 'rss-fetcher',
+  durationMs: 1200,
+  status: 'success',
+  fallbackCount: 0,
+  parseFailureCount: 0,
+  timestamp: '2026-03-19T10:00:00Z',
+  message: null,
   ...overrides,
 });
 
@@ -118,9 +149,9 @@ describe('ClaimsTab case-scoped states', () => {
     expect(await screen.findByText(/No claims have been recorded/)).toBeDefined();
   });
 
-  it('shows a retryable error that clears on retry', async () => {
+  it('shows a retryable error that clears on retry for both claims and evidence', async () => {
     apiMocks.getClaimsOverviewForCase.mockRejectedValueOnce(new Error('claims 500'));
-    renderAt(<ClaimsTab caseId="case-1" />, '/cases/case-1/claims');
+    const first = renderAt(<ClaimsTab caseId="case-1" />, '/cases/case-1/claims');
 
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toContain('claims 500');
@@ -131,6 +162,20 @@ describe('ClaimsTab case-scoped states', () => {
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
     expect(await screen.findByText('Claim text')).toBeDefined();
     expect(apiMocks.getClaimsOverviewForCase).toHaveBeenCalledTimes(2);
+    first.unmount();
+
+    apiMocks.getEvidenceForCase.mockRejectedValueOnce(new Error('evidence 500'));
+    renderAt(<EvidenceTab caseId="case-1" />, '/cases/case-1/evidence');
+
+    const evidenceAlert = await screen.findByRole('alert');
+    expect(evidenceAlert.textContent).toContain('evidence 500');
+    expect(screen.queryByText(/No evidence has been recorded/)).toBeNull();
+
+    apiMocks.getEvidenceForCase.mockResolvedValueOnce([makeEvidence({ title: 'Recovered' })]);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    expect(await screen.findByText('Recovered')).toBeDefined();
   });
 
   it('encodes the claim id in the evidence deep link', async () => {
@@ -149,19 +194,28 @@ describe('ClaimsTab case-scoped states', () => {
     );
   });
 
-  it('exposes narrative expansion state through aria-expanded', async () => {
+  it('exposes tab state interactions through aria attributes for claims and evidence', async () => {
     apiMocks.getClaimsOverviewForCase.mockResolvedValue({
       claims: [makeClaim({ narrativeClusterId: 'c-1' })],
       narratives: [
         { id: 'n-1', clusterId: 'c-1', stanceSummary: 'Cluster summary', sourceCount: 2, claimCount: 1 },
       ],
     });
-    renderAt(<ClaimsTab caseId="case-1" />, '/cases/case-1/claims');
+    const first = renderAt(<ClaimsTab caseId="case-1" />, '/cases/case-1/claims');
 
     const toggle = await screen.findByRole('button', { name: /Cluster summary/i });
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
     fireEvent.click(toggle);
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    first.unmount();
+
+    apiMocks.getEvidenceForCase.mockResolvedValue([makeEvidence({})]);
+    renderAt(<EvidenceTab caseId="case-1" />, '/cases/case-1/evidence');
+
+    const highButton = await screen.findByRole('button', { name: 'High' });
+    expect(highButton.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(highButton);
+    expect(highButton.getAttribute('aria-pressed')).toBe('true');
   });
 });
 
@@ -170,19 +224,18 @@ describe('EvidenceTab case-scoped states', () => {
     vi.clearAllMocks();
   });
 
-  it('keeps the URL claim filter working and reports an unlinked filter', async () => {
+  it('keeps the URL claim filter working and reports unlinked and unmatched filters', async () => {
     apiMocks.getEvidenceForCase.mockResolvedValue([
       makeEvidence({ id: 'ev-1', title: 'Linked evidence', linkedClaims: ['claim-1'] }),
       makeEvidence({ id: 'ev-2', title: 'Unlinked evidence', linkedClaims: ['other'] }),
     ]);
-    renderAt(<EvidenceTab caseId="case-1" />, '/cases/case-1/evidence?claim=claim-1');
+    const first = renderAt(<EvidenceTab caseId="case-1" />, '/cases/case-1/evidence?claim=claim-1');
 
     expect(await screen.findByText('Linked evidence')).toBeDefined();
     expect(screen.queryByText('Unlinked evidence')).toBeNull();
     expect(screen.getByText(/Filtered to evidence linked to claim/i)).toBeDefined();
-  });
+    first.unmount();
 
-  it('reports a claim filter that matches no evidence instead of showing everything', async () => {
     apiMocks.getEvidenceForCase.mockResolvedValue([makeEvidence({ linkedClaims: [] })]);
     renderAt(<EvidenceTab caseId="case-1" />, '/cases/case-1/evidence?claim=missing');
 
@@ -195,31 +248,6 @@ describe('EvidenceTab case-scoped states', () => {
     renderAt(<EvidenceTab caseId="case-1" />, '/cases/case-1/evidence');
 
     expect(await screen.findByText(/No evidence has been recorded/)).toBeDefined();
-  });
-
-  it('shows a retryable error and clears it after a successful retry', async () => {
-    apiMocks.getEvidenceForCase.mockRejectedValueOnce(new Error('evidence 500'));
-    renderAt(<EvidenceTab caseId="case-1" />, '/cases/case-1/evidence');
-
-    const alert = await screen.findByRole('alert');
-    expect(alert.textContent).toContain('evidence 500');
-    expect(screen.queryByText(/No evidence has been recorded/)).toBeNull();
-
-    apiMocks.getEvidenceForCase.mockResolvedValueOnce([makeEvidence({ title: 'Recovered' })]);
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-
-    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
-    expect(await screen.findByText('Recovered')).toBeDefined();
-  });
-
-  it('marks the active credibility filter with aria-pressed', async () => {
-    apiMocks.getEvidenceForCase.mockResolvedValue([makeEvidence({})]);
-    renderAt(<EvidenceTab caseId="case-1" />, '/cases/case-1/evidence');
-
-    const highButton = await screen.findByRole('button', { name: 'High' });
-    expect(highButton.getAttribute('aria-pressed')).toBe('false');
-    fireEvent.click(highButton);
-    expect(highButton.getAttribute('aria-pressed')).toBe('true');
   });
 });
 
@@ -236,7 +264,7 @@ describe('case switch races', () => {
     vi.clearAllMocks();
   });
 
-  it('keeps case B claims when a late case A response arrives', async () => {
+  it('keeps case-scoped caches separate across case switches and ignores late responses', async () => {
     const deferredA = Deferred();
     const claimB = makeClaim({ id: 'claim-b', text: 'Claim from B' });
     const claimA = makeClaim({ id: 'claim-a', text: 'Claim from A' });
@@ -249,7 +277,7 @@ describe('case switch races', () => {
 
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const queryClientRef = queryClient;
-    render(
+    const claimsView = render(
       <QueryClientProvider client={queryClientRef}>
         <MemoryRouter initialEntries={['/cases/case-a/claims']}>
           <Routes>
@@ -268,6 +296,71 @@ describe('case switch races', () => {
 
     expect(screen.getByText('Claim from B')).toBeDefined();
     expect(screen.queryByText('Claim from A')).toBeNull();
+    claimsView.unmount();
+
+    // Parties key their cache per case: two cases never share results.
+    apiMocks.getPartiesForCase.mockImplementation((caseId: string) =>
+      Promise.resolve([makeParty(`${caseId}-only`)])
+    );
+    const partyClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const partyView = render(
+      <QueryClientProvider client={partyClient}>
+        <MemoryRouter>
+          <PartiesTab caseId="case-a" />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    expect(await screen.findByText('Party case-a-only')).toBeDefined();
+    partyView.rerender(
+      <QueryClientProvider client={partyClient}>
+        <MemoryRouter>
+          <PartiesTab caseId="case-b" />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    expect(await screen.findByText('Party case-b-only')).toBeDefined();
+    expect(screen.queryByText('Party case-a-only')).toBeNull();
+    expect(partyClient.getQueryData<Party[]>(['parties', 'case-a'])?.map((p) => p.id)).toEqual([
+      'case-a-only',
+    ]);
+    expect(partyClient.getQueryData<Party[]>(['parties', 'case-b'])?.map((p) => p.id)).toEqual([
+      'case-b-only',
+    ]);
+    partyView.unmount();
+
+    // Run history also caches each case separately.
+    apiMocks.getRunHistoryForCase.mockImplementation((caseId: string) =>
+      Promise.resolve([
+        makeRun(`run-${caseId}`, { stage: caseId === 'case-a' ? 'RETRIEVE' : 'REVIEW' }),
+      ])
+    );
+    apiMocks.getInvestigationRuns.mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 50,
+      offset: 0,
+      hasMore: false,
+    });
+    const runClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const runView = render(
+      <QueryClientProvider client={runClient}>
+        <MemoryRouter>
+          <RunHistoryTab caseId="case-a" />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    expect(await screen.findByText('RETRIEVE')).toBeDefined();
+    runView.rerender(
+      <QueryClientProvider client={runClient}>
+        <MemoryRouter>
+          <RunHistoryTab caseId="case-b" />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    expect(await screen.findByText('REVIEW')).toBeDefined();
+    expect(screen.queryByText('RETRIEVE')).toBeNull();
+    expect(runClient.getQueryData<RunHistoryItem[]>(['run-history', 'case-a'])).toHaveLength(1);
+    expect(runClient.getQueryData<RunHistoryItem[]>(['run-history', 'case-b'])).toHaveLength(1);
   });
 
   it('resets an interacted case A filter and expansion when switching to case B', async () => {

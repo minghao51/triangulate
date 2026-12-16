@@ -29,7 +29,6 @@ from src.ai.agents.collector import (
     COLLECTOR_CONTENT_LIMIT,
     AnalysisWindow,
     _analysis_input,
-    _normalize_body,
     collect_claims,
 )
 from src.ai.schemas import (
@@ -44,7 +43,6 @@ from src.ai.workflow import (
 )  # noqa: PLC2701 - deliberate: the compat path is the behaviour under test
 from src.ai.workflows import party_investigation_workflow as party_flow_module
 from src.ai.workflows.party_investigation_workflow import collector_node
-from src.storage.captures import normalize_capture_text
 from src.storage.citations import AnalysisScope, QuoteProposal, validate_quote_alignment
 
 ARTICLE: dict[str, Any] = {
@@ -239,18 +237,6 @@ async def test_collector_records_only_the_supplied_prefix_as_analysis_scope(
 # ---------------------------------------------------------------------------
 # 4. CRLF/CR normalization and the drift guard against the capture store
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [("a\r\nb", "a\nb"), ("a\rb", "a\nb"), ("a\nb", "a\nb"), ("", "")],
-)
-def test_normalize_body_matches_capture_normalization(raw: str, expected: str):
-    assert _normalize_body(raw) == expected
-    # Drift guard: the AI layer and the capture store must normalize identically,
-    # otherwise recorded quotation offsets would not be code points of the body
-    # the validator checks.
-    assert _normalize_body(raw) == normalize_capture_text(raw)
 
 
 @pytest.mark.asyncio

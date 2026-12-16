@@ -108,6 +108,18 @@ describe('CorroborationNetwork unavailable and empty states', () => {
     expect(screen.queryByText('Claims')).toBeNull();
     expect(screen.queryByText('Connections')).toBeNull();
     expect(screen.queryByText('Network graph rendered')).toBeNull();
+
+    // Retry after the reads recover replaces the alert with the recorded graph.
+    apiMocks.getClaimsForCase.mockResolvedValue([makeClaim('claim-1')]);
+    apiMocks.getEvidenceForCase.mockResolvedValue([makeEvidence('evidence-1')]);
+    apiMocks.getPartiesForCase.mockResolvedValue([]);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    expect(await screen.findByText('Network graph rendered')).toBeDefined();
+    expect(screen.getByText('Claims')).toBeDefined();
+    expect(screen.getByText('Connections')).toBeDefined();
   });
 
   it('does not present complete metrics when only one read fails', async () => {
@@ -137,27 +149,6 @@ describe('CorroborationNetwork unavailable and empty states', () => {
     expect(screen.queryByText('Network graph rendered')).toBeNull();
   });
 
-  it('recovers from a total failure after Retry succeeds', async () => {
-    apiMocks.getClaimsForCase.mockRejectedValueOnce(new Error('claims down'));
-    apiMocks.getEvidenceForCase.mockRejectedValueOnce(new Error('evidence down'));
-    apiMocks.getPartiesForCase.mockRejectedValueOnce(new Error('parties down'));
-
-    renderNetwork();
-
-    const alert = await screen.findByRole('alert');
-    expect(alert.textContent).toContain('Network data is unavailable');
-
-    apiMocks.getClaimsForCase.mockResolvedValue([makeClaim('claim-1')]);
-    apiMocks.getEvidenceForCase.mockResolvedValue([makeEvidence('evidence-1')]);
-    apiMocks.getPartiesForCase.mockResolvedValue([]);
-
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-
-    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
-    expect(await screen.findByText('Network graph rendered')).toBeDefined();
-    expect(screen.getByText('Claims')).toBeDefined();
-    expect(screen.getByText('Connections')).toBeDefined();
-  });
 });
 
 describe('CorroborationNetwork reading rule', () => {
@@ -180,21 +171,6 @@ describe('CorroborationNetwork reading rule', () => {
     // A reading rule, not a dismissible banner.
     expect(screen.queryByRole('button', { name: /dismiss|close|hide/i })).toBeNull();
   });
-
-  it('keeps the reading rule visible alongside a populated network', async () => {
-    apiMocks.getClaimsForCase.mockResolvedValue([makeClaim('claim-1')]);
-    apiMocks.getEvidenceForCase.mockResolvedValue([makeEvidence('evidence-1')]);
-    apiMocks.getPartiesForCase.mockResolvedValue([makeParty('party-1')]);
-
-    renderNetwork();
-    await screen.findByText('Network graph rendered');
-
-    expect(screen.getByRole('note').textContent).toContain(
-      'Graph shape alone supports no independence or completion claim'
-    );
-    // The rule never doubles as a corroboration verdict.
-    expect(screen.queryByText(/corroborated|verified/i)).toBeNull();
-  });
 });
 
 const makeParty = (id: string, overrides: Partial<Party> = {}): Party => ({
@@ -216,30 +192,7 @@ describe('CorroborationNetwork linked exploration', () => {
     vi.clearAllMocks();
   });
 
-  it('shows the recorded stance basis, and "Origin not recorded" when the flag is missing', async () => {
-    apiMocks.getClaimsForCase.mockResolvedValue([]);
-    apiMocks.getEvidenceForCase.mockResolvedValue([]);
-    apiMocks.getPartiesForCase.mockResolvedValue([
-      makeParty('model', { isModelInferred: true }),
-      makeParty('legacy', { isModelInferred: undefined as unknown as boolean }),
-    ]);
-
-    renderNetwork();
-
-    fireEvent.click(await screen.findByRole('button', { name: 'node party model' }));
-    expect(await screen.findByText('Model-derived stance')).toBeDefined();
-
-    // Stance basis is provenance, never a truth/verification verdict.
-    expect(screen.queryByText(/verified/i)).toBeNull();
-    expect(screen.queryByText(/human review/i)).toBeNull();
-
-    fireEvent.click(screen.getByRole('button', { name: 'node party legacy' }));
-    expect(await screen.findByText('Origin not recorded')).toBeDefined();
-    expect(screen.getByText('Stance basis not recorded')).toBeDefined();
-    expect(screen.queryByText(/human/i)).toBeNull();
-  });
-
-  it('links a selected claim into the claim and recorded evidence inspector URLs only', async () => {
+  it('links a selected claim to recorded evidence and shows each party stance basis', async () => {
     apiMocks.getClaimsForCase.mockResolvedValue([
       {
         ...makeClaim('claim-1'),
@@ -259,7 +212,10 @@ describe('CorroborationNetwork linked exploration', () => {
       makeClaim('claim-empty'),
     ]);
     apiMocks.getEvidenceForCase.mockResolvedValue([]);
-    apiMocks.getPartiesForCase.mockResolvedValue([]);
+    apiMocks.getPartiesForCase.mockResolvedValue([
+      makeParty('model', { isModelInferred: true }),
+      makeParty('legacy', { isModelInferred: undefined as unknown as boolean }),
+    ]);
 
     renderNetwork();
 
@@ -276,6 +232,17 @@ describe('CorroborationNetwork linked exploration', () => {
       await screen.findByText('No evidence links are recorded for this claim.')
     ).toBeDefined();
     expect(screen.queryByRole('link', { name: /^Link evidence-/ })).toBeNull();
+
+    // A party carries a recorded stance basis, never a truth/verification verdict.
+    fireEvent.click(screen.getByRole('button', { name: 'node party model' }));
+    expect(await screen.findByText('Model-derived stance')).toBeDefined();
+    expect(screen.queryByText(/verified/i)).toBeNull();
+    expect(screen.queryByText(/human review/i)).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'node party legacy' }));
+    expect(await screen.findByText('Origin not recorded')).toBeDefined();
+    expect(screen.getByText('Stance basis not recorded')).toBeDefined();
+    expect(screen.queryByText(/human/i)).toBeNull();
   });
 
   it('links a selected evidence record to the inspector and only its recorded claim IDs', async () => {

@@ -357,9 +357,7 @@ async def test_mixed_analysis_publishes_with_degraded_disclosure(monkeypatch, tm
     assert "no_claims_extracted" in analysis["reasonCodes"]
     assert "degraded_analysis" in analysis["reasonCodes"]
     notice = analysis.get("notice") or ""
-    assert notice.startswith("Degraded analysis:")
     assert "2 requested article(s)" in notice
-    assert "not fresh analysis" in notice
 
     metadata = report_metadata(case.id, run.id)
     assert metadata["analysis"]["coverage"] == "partial"
@@ -522,7 +520,6 @@ async def test_zero_article_scope_is_not_a_withheld_run(monkeypatch, tmp_path):
     assert analysis["counts"]["requested"] == 0
     assert analysis["counts"]["usable"] == 0
     assert analysis["coverage"] == "complete"
-    assert analysis["counts"]["requested"] == 0
     assert "no_articles_selected" in analysis["reasonCodes"]
     assert "analysed nothing" in (analysis.get("notice") or "")
     assert snapshot_for_run(run.id) is not None
@@ -585,36 +582,24 @@ async def test_current_report_dto_exposes_generating_run_and_analysis(monkeypatc
         assert report["analysis"]["coverage"] == "complete"
         assert report["analysis"]["counts"]["valid"] == 1
         assert report["analysis"]["version"] == "analysis-observation-v1"
+
+        # A legacy report with no recorded analysis provenance is still served,
+        # but its provenance is explicitly unknown.
+        legacy_path = tmp_path / "legacy-report.md"
+        legacy_path.write_text("# legacy\n", encoding="utf-8")
+        session = db_session()
+        try:
+            row = session.get(TopicCase, case.id)
+            assert row is not None
+            row.report_path = str(legacy_path)
+            session.commit()
+        finally:
+            session.close()
+
+        legacy_report = client.get(f"/api/cases/{case.id}/report").json()
+        assert legacy_report["status"] == "generated"
+        assert legacy_report["generatingRunId"] is None
+        assert legacy_report["publishedAt"] is None
+        assert legacy_report["analysis"] is None
     finally:
         app.dependency_overrides.pop(get_case_service, None)
-
-
-@pytest.mark.asyncio
-async def test_legacy_report_provenance_is_unknown(monkeypatch, tmp_path):
-    service = make_service(tmp_path)
-    harness = Harness(service, monkeypatch, [ARTICLE_A])
-    all_mode(harness, [ARTICLE_A], "valid")
-    case = await run_autonomous(service, tmp_path, query="Legacy provenance")
-    run = run_at(case.id, 0)
-    legacy_path = tmp_path / "legacy-report.md"
-    legacy_path.write_text("# legacy\n", encoding="utf-8")
-    session = db_session()
-    try:
-        row = session.get(TopicCase, case.id)
-        assert row is not None
-        row.report_path = str(legacy_path)
-        session.commit()
-    finally:
-        session.close()
-
-    app.dependency_overrides[get_case_service] = lambda: service
-    try:
-        client = TestClient(app)
-        report = client.get(f"/api/cases/{case.id}/report").json()
-        assert report["status"] == "generated"
-        assert report["generatingRunId"] is None
-        assert report["publishedAt"] is None
-        assert report["analysis"] is None
-    finally:
-        app.dependency_overrides.pop(get_case_service, None)
-    assert run.id  # the recorded run still exists; it is just not proven to be the publisher

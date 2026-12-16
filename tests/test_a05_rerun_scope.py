@@ -16,7 +16,6 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 
-from src.cases.service import STAGE_ORDER
 from src.ingester.topic_fetcher import describe_source_outcomes
 from src.storage import (
     CaseArticle,
@@ -25,7 +24,6 @@ from src.storage import (
     CaseStatus,
     CaseWriterConflict,
     Event,
-    InvestigationCoverage,
     InvestigationRun,
     InvestigationRunStatus,
     InvestigationRunTrigger,
@@ -763,13 +761,6 @@ async def test_source_run_from_another_case_is_rejected(monkeypatch, tmp_path):
             output_dir=tmp_path,
         )
     assert len(runs_for(tmp_path, first.id)) == 1
-
-
-def test_stage_order_starts_at_bootstrap():
-    assert STAGE_ORDER[0] == CaseStageName.BOOTSTRAP
-    assert InvestigationCoverage.COMPLETE_REQUESTED_SCOPE.value == (
-        "complete_requested_scope"
-    )
 
 
 def install_cli(monkeypatch, tmp_path: Path, service) -> None:

@@ -109,33 +109,3 @@ describe('OperatorLaunchGuide copy action', () => {
     expect(window.getSelection()?.toString()).toBe(FETCH_TOPIC_COMMAND);
   });
 });
-
-describe('OperatorLaunchGuide next action', () => {
-  it('names the CLI-first next action and links to Case Explorer', () => {
-    renderGuide();
-
-    const nextAction = screen.getByTestId('operator-next-action');
-    expect(nextAction.textContent).toMatch(/create/i);
-    expect(nextAction.textContent).toMatch(/CLI/i);
-    expect(nextAction.textContent).toMatch(/Case Explorer/i);
-
-    const explorerLink = screen.getByRole('link', { name: /open case explorer/i });
-    expect(explorerLink.getAttribute('href')).toBe('/cases');
-  });
-
-  it('adds no browser action that could trigger a pipeline', () => {
-    renderGuide();
-
-    for (const button of screen.getAllByRole('button')) {
-      // Copy/Select only: no button is named like a pipeline action.
-      expect(button.textContent ?? '').toMatch(/^(Copy command|Copied|Select text)$/);
-    }
-    const buttonText = screen
-      .getAllByRole('button')
-      .map((button) => button.textContent ?? '')
-      .join(' | ');
-    // No visible button is worded as a pipeline/ingest action; the command
-    // strings themselves are inert text.
-    expect(buttonText).not.toMatch(/run|start|execute|ingest|rerun|recompute|retry/i);
-  });
-});

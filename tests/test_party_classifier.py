@@ -2,26 +2,32 @@
 
 import pytest
 from unittest.mock import patch
-from src.ai.agents.party_classifier import classify_parties, _fallback_classification
+from src.ai.agents.party_classifier import classify_parties
 
 
 @pytest.mark.asyncio
-async def test_classify_parties_returns_dict_structure():
-    """Test that classify_parties returns proper dict structure."""
+async def test_classify_parties_falls_back_to_observable_classification():
+    """With no API key the observable fallback still classifies the entities."""
     article = {
         "title": "Test Article",
         "content": "Test content about US and America...",
     }
     entities = ["US", "America"]
 
-    # With no API key, should use fallback
     with patch("src.ai.agents.party_classifier.os.getenv", return_value=None):
         result = await classify_parties(article, entities)
 
-    assert "parties" in result
-    assert isinstance(result["parties"], list)
-    # Fallback should still group US and America
-    assert len(result["parties"]) <= 2
+    assert set(result.keys()) >= {"parties"}
+    parties = result["parties"]
+    assert isinstance(parties, list)
+    assert {party["canonical_name"] for party in parties} == {"US", "America"}
+    aliases = {
+        alias
+        for party in parties
+        for alias in party.get("aliases", [])
+    }
+    assert aliases == {"US", "America"}
+    assert all(party.get("reasoning") for party in parties)
 
 
 @pytest.mark.asyncio
@@ -34,17 +40,3 @@ async def test_classify_parties_with_empty_entities():
 
     assert result["parties"] == []
 
-
-def test_fallback_classification_groups_by_string_similarity():
-    """Fallback groups similar entities when LLM unavailable."""
-    entities = ["US", "USA", "America", "iran", "Iranian", "Tehran"]
-
-    result = _fallback_classification(entities)
-
-    # Should group by similar strings
-    # US and USA should group, US/America should group if substring match works
-    assert len(result["parties"]) <= 6  # Should be less than original entities
-    # Check that variations are grouped
-    for party in result["parties"]:
-        assert len(party["aliases"]) >= 1
-        assert "canonical_name" in party

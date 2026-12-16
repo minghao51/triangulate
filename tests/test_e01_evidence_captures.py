@@ -130,7 +130,7 @@ def build_event(
     title: str = "Fallback source event",
     claims: list[dict] | None = None,
     evidence: list[dict] | None = None,
-    source_url: str = "https://example.com/source-1",
+    source_url: str | None = "https://example.com/source-1",
     verification_status: str = "PROBABLE",
 ) -> dict:
     return {
@@ -280,6 +280,17 @@ def test_capture_rows_are_append_only_at_the_orm_boundary(tmp_path):
         with pytest.raises(ValueError, match="append-only"):
             session.flush()
         session.rollback()
+
+        old = upsert_evidence_capture(
+            session, evidence_id="evidence-history", text="Old body"
+        )
+        upsert_evidence_capture(
+            session, evidence_id="evidence-history", text="New body"
+        )
+        session.delete(old)
+        with pytest.raises(ValueError, match="append-only"):
+            session.flush()
+        session.rollback()
     finally:
         session.close()
 
@@ -416,6 +427,7 @@ def test_reobservation_preserves_first_capture_and_missing_body_keeps_projection
     )
     assert store_event_in_db(rerun, case_id="case-1", create_review=False) is True
     reused = read_captures(tmp_path)
+    assert reused is not None
     assert reused.id == original_id
     assert reused.recorded_at == original_recorded
     assert reused.observed_at == OBSERVED_1.replace(tzinfo=None)
@@ -493,7 +505,9 @@ def make_service(tmp_path) -> TopicCaseService:
     return TopicCaseService({"ai": {"model": "test-model"}}, output_root=tmp_path)
 
 
-def seed_case_article(tmp_path, *, raw_content="Raw\r\nbody", projection="Projection body"):
+def seed_case_article(
+    tmp_path, *, raw_content: str | None = "Raw\r\nbody", projection: str | None = "Projection body"
+):
     ensure_case(tmp_path)
     session = db_session(tmp_path)
     try:
@@ -635,6 +649,7 @@ def test_legacy_materialization_is_explicit_idempotent_and_unknown(tmp_path):
         first_metadata = copy.deepcopy(capture.metadata_json)
 
         repeat = materialize_legacy_capture(session, "evidence-legacy")
+        assert repeat is not None
         assert repeat.id == first_id
         assert repeat.recorded_at == first_recorded
         assert repeat.metadata_json == first_metadata
@@ -870,6 +885,7 @@ def test_observed_at_normalizes_offset_to_utc_and_first_observation_survives(tmp
             session.query(EvidenceCapture).filter_by(id=capture.id).one()
         )
         # SQLite returns a naive value representing the persisted UTC instant.
+        assert reloaded.observed_at is not None
         assert reloaded.observed_at.replace(tzinfo=UTC) == expected
 
         reuse = upsert_evidence_capture(
@@ -879,6 +895,7 @@ def test_observed_at_normalizes_offset_to_utc_and_first_observation_survives(tmp
             observed_at=datetime(2026, 3, 9, 0, 0, tzinfo=plus_eight),
         )
         assert reuse.id == capture.id
+        assert reuse.observed_at is not None
         assert reuse.observed_at.replace(tzinfo=UTC) == expected
 
         with pytest.raises(ValueError, match="timezone-aware"):
@@ -888,23 +905,6 @@ def test_observed_at_normalizes_offset_to_utc_and_first_observation_survives(tmp
                 text="Naive body",
                 observed_at=datetime(2026, 3, 8, 4, 5),
             )
-    finally:
-        session.close()
-
-
-def test_orm_delete_of_old_non_current_capture_is_rejected(tmp_path):
-    session = db_session(tmp_path)
-    try:
-        old = upsert_evidence_capture(
-            session, evidence_id="evidence-history", text="Old body"
-        )
-        upsert_evidence_capture(
-            session, evidence_id="evidence-history", text="New body"
-        )
-        session.delete(old)
-        with pytest.raises(ValueError, match="append-only"):
-            session.flush()
-        session.rollback()
     finally:
         session.close()
 

@@ -14,10 +14,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 
-from scripts.v01_e2e_fixture import (
-    REFINEMENT_VARIANTS_FILENAME,
-    materialize_refinement_states,
-)
+from scripts.v01_e2e_fixture import materialize_refinement_states
 from src.cases import TopicCaseService
 from src.cases.service import _payload_checksum
 from src.http.mappers import map_case_detail
@@ -67,13 +64,36 @@ def _session():
     return get_database().get_session_sync()
 
 
-def test_missing_case_variant_is_absent(fixture_env):
+def test_missing_case_and_absent_report_variants_are_absent(fixture_env):
     service, variants = fixture_env
     missing_case_id = variants["missingCase"]["caseId"]
 
     assert service.get_case(missing_case_id) is None
     assert service.get_case_details(missing_case_id) is None
     assert missing_case_id not in {case.id for case in service.list_cases()}
+
+    case_id = variants["absentReport"]["caseId"]
+    session = _session()
+    try:
+        case = session.get(TopicCase, case_id)
+        artifacts = list(
+            session.execute(
+                select(CaseArtifact).where(CaseArtifact.case_id == case_id)
+            ).scalars()
+        )
+        stored = (case.report_path, case.latest_manifest_path) if case else None
+    finally:
+        session.close()
+
+    assert stored == (None, None)
+    assert artifacts == []
+
+    detail = service.get_case_details(case_id)
+    assert detail is not None
+    assert detail["case"]["report_path"] is None
+    assert detail["case"]["latest_manifest_path"] is None
+    assert detail["artifacts"] == []
+    assert map_case_detail(detail).tabs.report.status == "pending"
 
 
 def test_wrong_case_annotation_target_belongs_to_other_case(fixture_env):
@@ -191,33 +211,6 @@ def test_unrecognized_timeline_status_is_preserved_raw(fixture_env, refinement_s
     )
 
 
-def test_absent_report_case_has_no_report_artifacts(fixture_env):
-    service, variants = fixture_env
-    case_id = variants["absentReport"]["caseId"]
-
-    session = _session()
-    try:
-        case = session.get(TopicCase, case_id)
-        artifacts = list(
-            session.execute(
-                select(CaseArtifact).where(CaseArtifact.case_id == case_id)
-            ).scalars()
-        )
-        stored = (case.report_path, case.latest_manifest_path) if case else None
-    finally:
-        session.close()
-
-    assert stored == (None, None)
-    assert artifacts == []
-
-    detail = service.get_case_details(case_id)
-    assert detail is not None
-    assert detail["case"]["report_path"] is None
-    assert detail["case"]["latest_manifest_path"] is None
-    assert detail["artifacts"] == []
-    assert map_case_detail(detail).tabs.report.status == "pending"
-
-
 def test_legacy_capture_has_unknown_provenance(fixture_env):
     service, variants = fixture_env
     legacy = variants["legacyCapture"]
@@ -251,19 +244,3 @@ def test_legacy_capture_has_unknown_provenance(fixture_env):
     assert summary["metadata"] == {}
     assert summary["is_current"] is False
 
-
-def test_variants_are_additive_next_to_the_baseline_manifest(refinement_state):
-    out = refinement_state["out"]
-    baseline_on_disk = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
-    written = json.loads(
-        (out / REFINEMENT_VARIANTS_FILENAME).read_text(encoding="utf-8")
-    )
-
-    # The baseline manifest keeps its documented shape and counts; the extra
-    # states are described in their own file next to it.
-    assert "refinementVariants" not in baseline_on_disk
-    assert baseline_on_disk["caseId"] == refinement_state["baseline"]["caseId"]
-    assert baseline_on_disk["expectedCounts"]["cases"] == 2
-    assert written == refinement_state["variants"]
-    assert written["baselineManifest"] == "manifest.json"
-    assert written["additions"] == {"cases": 1, "events": 1, "captureVersions": 1}

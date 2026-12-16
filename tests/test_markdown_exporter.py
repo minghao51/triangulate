@@ -73,26 +73,24 @@ def sample_metadata():
 class TestMarkdownExporter:
     """Test MarkdownExporter class."""
 
-    def test_export_creates_file(self, exporter, sample_results, sample_metadata, tmp_path):
-        """Test that export creates a file."""
+    def test_export_creates_file_and_parent_directory(
+        self, exporter, sample_results, sample_metadata, tmp_path
+    ):
+        """Test that export creates the output directory and file."""
         output_path = tmp_path / "output.md"
-
         exporter.export(sample_results, sample_metadata, output_path)
-
         assert output_path.exists()
 
-    def test_export_creates_directory(self, exporter, sample_results, sample_metadata, tmp_path):
-        """Test that export creates output directory if it doesn't exist."""
         output_dir = tmp_path / "subdir" / "output"
-        output_path = output_dir / "results.md"
-
-        exporter.export(sample_results, sample_metadata, output_path)
-
+        nested_path = output_dir / "results.md"
+        exporter.export(sample_results, sample_metadata, nested_path)
         assert output_dir.exists()
-        assert output_path.exists()
+        assert nested_path.exists()
 
-    def test_export_contains_header(self, exporter, sample_results, sample_metadata, tmp_path):
-        """Test that exported file contains header."""
+    def test_export_contains_all_sections_in_order(
+        self, exporter, sample_results, sample_metadata, tmp_path
+    ):
+        """The structured document has every section, in the defined order."""
         output_path = tmp_path / "output.md"
 
         exporter.export(sample_results, sample_metadata, output_path)
@@ -103,65 +101,33 @@ class TestMarkdownExporter:
         assert "**Conflict Context:** Gaza War" in content
         assert "**Analyzed:**" in content
 
-    def test_export_contains_summary(self, exporter, sample_results, sample_metadata, tmp_path):
-        """Test that exported file contains summary section."""
-        output_path = tmp_path / "output.md"
+        section_markers = [
+            "## Summary",
+            "## Key Findings",
+            "## Party Perspectives",
+            "## Timeline",
+            "## Sources Analyzed",
+        ]
+        positions = [content.index(marker) for marker in section_markers]
+        assert positions == sorted(positions)
 
-        exporter.export(sample_results, sample_metadata, output_path)
-
-        content = output_path.read_text()
-
-        assert "## Summary" in content
+        # Summary
         assert "processed **1 articles**" in content
         assert "identified **1 distinct narratives**" in content
         assert "across **2 parties/entities**" in content
         assert "This analysis covers recent ceasefire negotiations" in content
 
-    def test_export_contains_key_findings(self, exporter, sample_results, sample_metadata, tmp_path):
-        """Test that exported file contains key findings section."""
-        output_path = tmp_path / "output.md"
-
-        exporter.export(sample_results, sample_metadata, output_path)
-
-        content = output_path.read_text()
-
-        assert "## Key Findings" in content
+        # Key findings
         assert "### Confirmed Facts" in content
         assert "### Contested Claims" in content
         assert "Test claim confirmed" in content
 
-    def test_export_contains_party_perspectives(self, exporter, sample_results, sample_metadata, tmp_path):
-        """Test that exported file contains party perspectives section."""
-        output_path = tmp_path / "output.md"
-
-        exporter.export(sample_results, sample_metadata, output_path)
-
-        content = output_path.read_text()
-
-        assert "## Party Perspectives" in content
+        # Party perspectives
         assert "### Hamas" in content
         assert "### Israel" in content
         assert "Supports ceasefire conditions" in content
 
-    def test_export_contains_timeline(self, exporter, sample_results, sample_metadata, tmp_path):
-        """Test that exported file contains timeline section."""
-        output_path = tmp_path / "output.md"
-
-        exporter.export(sample_results, sample_metadata, output_path)
-
-        content = output_path.read_text()
-
-        assert "## Timeline" in content
-
-    def test_export_contains_sources(self, exporter, sample_results, sample_metadata, tmp_path):
-        """Test that exported file contains sources section."""
-        output_path = tmp_path / "output.md"
-
-        exporter.export(sample_results, sample_metadata, output_path)
-
-        content = output_path.read_text()
-
-        assert "## Sources Analyzed" in content
+        # Sources analyzed
         assert "**Articles fetched:** 10" in content
         assert "**Articles processed:** 5" in content  # Fixed: uses metadata value
         assert "**Sources analyzed:** 2" in content
@@ -178,6 +144,19 @@ class TestMarkdownExporter:
 
         assert "## Timeline" in content
         assert "No timeline events available" in content
+
+    def test_export_contains_key_findings(self, exporter, sample_results, sample_metadata, tmp_path):
+        """Test that exported file contains key findings section."""
+        output_path = tmp_path / "output.md"
+
+        exporter.export(sample_results, sample_metadata, output_path)
+
+        content = output_path.read_text()
+
+        assert "## Key Findings" in content
+        assert "### Confirmed Facts" in content
+        assert "### Contested Claims" in content
+        assert "Test claim confirmed" in content
 
     def test_export_with_timeline_events(self, exporter, tmp_path):
         """Test exporting with timeline events."""

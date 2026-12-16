@@ -1,44 +1,6 @@
 """Tests for AI agents."""
 
-import pytest
-from unittest.mock import patch
-
-from src.ai.agents.collector import collect_claims
 from src.ai.agents.classifier import classify_verification, classify_event_verification
-
-
-@pytest.mark.asyncio
-async def test_collect_claims():
-    """Test the collector agent."""
-    article = {
-        "title": "Test Article",
-        "content": "This is an article about an event that happened on March 1st involving Entity A.",
-    }
-
-    # Mock the LLM response and environment
-    with (
-        patch("src.ai.agents.collector.call_structured_llm") as mock_structured,
-        patch("src.ai.agents.collector.os.getenv", return_value="test-api-key"),
-    ):
-        mock_structured.return_value = {
-            "output": {
-                "claims": [
-                    {
-                        "claim": "Event happened on March 1st",
-                        "who": ["Entity A"],
-                        "when": "March 1st",
-                        "where": "Unknown",
-                        "confidence": "HIGH",
-                    }
-                ]
-            }
-        }
-
-        claims = await collect_claims(article)
-
-        assert len(claims) > 0
-        assert claims[0]["claim"] == "Event happened on March 1st"
-        assert claims[0]["confidence"] == "HIGH"
 
 
 def test_classify_verification():

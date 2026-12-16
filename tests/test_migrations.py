@@ -541,36 +541,8 @@ def _create_legacy_v8_database_with_evidence(db_path) -> None:
 
 
 def test_migration_9_upgrades_legacy_reviews_and_preserves_decision(tmp_path):
-    """A version-6 database gains the review hash columns without data loss."""
+    """A version-6 database gains review hash columns; reruns preserve existing rows."""
     db_path = tmp_path / "triangulate-legacy.db"
-    _create_legacy_database(db_path)
-
-    run_migrations(str(db_path))
-
-    connection = sqlite3.connect(db_path)
-    try:
-        version = connection.execute("SELECT MAX(version) FROM _migrations").fetchone()[0]
-        assert version == LATEST_MIGRATION_VERSION
-        columns = {
-            row[1] for row in connection.execute("PRAGMA table_info(reviews)").fetchall()
-        }
-        assert {"analysis_hash", "previous_decision_json"} <= columns
-
-        row = connection.execute(
-            "SELECT id, event_id, status, reviewed_at, notes, analysis_hash,"
-            " previous_decision_json FROM reviews"
-        ).fetchone()
-        assert row[:5] == LEGACY_REVIEW_ROW[:5]
-        # Nullable new fields: an unknown baseline stays unknown, never invented.
-        assert row[5] is None
-        assert row[6] is None
-    finally:
-        connection.close()
-
-
-def test_migration_9_is_repeatable_and_keeps_existing_rows(tmp_path):
-    """Re-running migrations is a no-op for version 7 and preserves review rows."""
-    db_path = tmp_path / "triangulate-repeat.db"
     _create_legacy_database(db_path)
 
     run_migrations(str(db_path))
@@ -584,16 +556,21 @@ def test_migration_9_is_repeatable_and_keeps_existing_rows(tmp_path):
                 "SELECT version FROM _migrations ORDER BY version"
             ).fetchall()
         ]
-        assert versions.count(LATEST_MIGRATION_VERSION) == 1
-        if versions:
-            assert versions == list(range(1, LATEST_MIGRATION_VERSION + 1))
+        assert versions == list(range(1, LATEST_MIGRATION_VERSION + 1))
+        columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(reviews)").fetchall()
+        }
+        assert {"analysis_hash", "previous_decision_json"} <= columns
 
-        count = connection.execute("SELECT COUNT(*) FROM reviews").fetchone()[0]
-        assert count == 1
+        assert connection.execute("SELECT COUNT(*) FROM reviews").fetchone()[0] == 1
         row = connection.execute(
-            "SELECT id, event_id, status, reviewed_at, notes FROM reviews"
+            "SELECT id, event_id, status, reviewed_at, notes, analysis_hash,"
+            " previous_decision_json FROM reviews"
         ).fetchone()
-        assert row == LEGACY_REVIEW_ROW[:5]
+        assert row[:5] == LEGACY_REVIEW_ROW[:5]
+        # Nullable new fields: an unknown baseline stays unknown, never invented.
+        assert row[5] is None
+        assert row[6] is None
     finally:
         connection.close()
 
@@ -690,6 +667,7 @@ def test_migration_10_adds_capture_schema_without_copying_legacy_content(tmp_pat
     db_path = tmp_path / "triangulate-legacy-captures.db"
     _create_legacy_v8_database_with_evidence(db_path)
 
+    run_migrations(str(db_path))
     run_migrations(str(db_path))
 
     connection = sqlite3.connect(db_path)
@@ -805,38 +783,12 @@ def test_migration_10_pointer_fk_parity_and_enforcement(tmp_path, schema):
         connection.close()
 
 
-def test_migration_10_is_repeatable_and_never_materializes_captures(tmp_path):
-    """Repeated migration runs leave legacy content uncopied."""
-    db_path = tmp_path / "triangulate-legacy-captures-repeat.db"
-    _create_legacy_v8_database_with_evidence(db_path)
-
-    run_migrations(str(db_path))
-    run_migrations(str(db_path))
-
-    connection = sqlite3.connect(db_path)
-    try:
-        versions = [
-            row[0]
-            for row in connection.execute(
-                "SELECT version FROM _migrations ORDER BY version"
-            ).fetchall()
-        ]
-        assert versions == list(range(1, LATEST_MIGRATION_VERSION + 1))
-        assert connection.execute(
-            "SELECT COUNT(*) FROM evidence_captures"
-        ).fetchone()[0] == 0
-        assert connection.execute(
-            "SELECT content FROM evidence_items"
-        ).fetchone()[0] == "Legacy body\r\nkept verbatim."
-    finally:
-        connection.close()
-
-
 def test_migration_11_adds_citation_schema_without_backfill_or_rewrite(tmp_path):
     """Migration 11 is additive: no citation rows and no legacy relation rewrite."""
     db_path = tmp_path / "triangulate-v8-citations.db"
     _create_v9_database_with_link(db_path)
 
+    run_migrations(str(db_path))
     run_migrations(str(db_path))
 
     connection = sqlite3.connect(db_path)
@@ -899,34 +851,6 @@ def test_migration_11_adds_citation_schema_without_backfill_or_rewrite(tmp_path)
             ("link-legacy-1",),
         ).fetchone()
         assert row == ("opposes", None, None, None, None, None, "not_provided")
-    finally:
-        connection.close()
-
-
-def test_migration_11_is_repeatable_and_schema_only(tmp_path):
-    """Repeated runs add nothing new and never rewrite or copy data."""
-    db_path = tmp_path / "triangulate-v8-citations-repeat.db"
-    _create_v9_database_with_link(db_path)
-
-    run_migrations(str(db_path))
-    run_migrations(str(db_path))
-
-    connection = sqlite3.connect(db_path)
-    try:
-        versions = [
-            row[0]
-            for row in connection.execute(
-                "SELECT version FROM _migrations ORDER BY version"
-            ).fetchall()
-        ]
-        assert versions == list(range(1, LATEST_MIGRATION_VERSION + 1))
-        assert connection.execute(
-            "SELECT COUNT(*) FROM claim_citations"
-        ).fetchone()[0] == 0
-        assert connection.execute(
-            "SELECT relation FROM claim_evidence_links WHERE id=?",
-            ("link-legacy-1",),
-        ).fetchone() == ("opposes",)
     finally:
         connection.close()
 

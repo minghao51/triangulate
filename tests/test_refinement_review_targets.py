@@ -247,23 +247,6 @@ def test_annotation_target_membership_and_422_parity(
     assert wrong_case.json() == missing.json()
 
 
-def test_annotation_missing_case_target_id_is_422_for_case_type(service):
-    response = _post_annotation(service, CASE_A, targetType="case", targetId="case-ghost")
-
-    assert response.status_code == 422
-    assert response.json()["detail"] == f"Annotation target is not part of case {CASE_A}"
-
-
-def test_narrative_target_rejected_when_cluster_unreachable_in_case(service):
-    """A stored narrative whose cluster has no case-scoped claim is unprovable."""
-    response = _post_annotation(
-        service, CASE_A, targetType="narrative", targetId="narrative-orphan"
-    )
-
-    assert response.status_code == 422
-    assert response.json()["detail"] == f"Annotation target is not part of case {CASE_A}"
-
-
 def test_wrong_case_claim_target_is_rejected_for_direct_callers(service):
     with pytest.raises(ValueError, match="is not part of case"):
         service.add_review_annotation(
@@ -414,6 +397,7 @@ def test_invalid_target_writes_no_annotation_and_no_audit_row(
     response = _post_annotation(service, CASE_A, targetType=target_type, targetId=target_id)
 
     assert response.status_code == 422
+    assert response.json()["detail"] == f"Annotation target is not part of case {CASE_A}"
     assert _annotation_audit_counts(CASE_A) == before
     # The rejected write must not leave the case claimed by a dead writer.
     assert _case_owner(CASE_A) == (None, None)

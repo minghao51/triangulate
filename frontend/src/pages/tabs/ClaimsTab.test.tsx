@@ -115,30 +115,31 @@ describe('ClaimsTab loaded-dataset browse', () => {
   });
 
   it('labels client paging over loaded results and renders at most 50 rows per page', async () => {
-    const claims = Array.from({ length: 500 }, (_, index) =>
+    const claims = Array.from({ length: 120 }, (_, index) =>
       makeClaim({ id: `claim-${String(index).padStart(3, '0')}`, text: `Loaded claim ${index}` })
     );
     apiMocks.getClaimsOverviewForCase.mockResolvedValue({ claims, narratives: [] });
     const { container } = renderClaims();
 
     expect(await screen.findByText('Loaded claim 0')).toBeDefined();
+    expect(rows(container).length).toBeLessThanOrEqual(50);
     expect(rows(container)).toHaveLength(50);
 
     const note = pagingNote(container);
-    expect(note?.textContent).toContain('50 of 500 loaded results');
-    expect(note?.textContent).toContain('page 1 of 10');
+    expect(note?.textContent).toContain('50 of 120 loaded results');
+    expect(note?.textContent).toContain('page 1 of 3');
     expect(note?.textContent).toMatch(/client-side/);
     expect(note?.textContent?.toLowerCase()).not.toContain('server');
 
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
     expect(rows(container)[0].getAttribute('data-claim-id')).toBe('claim-050');
-    expect(pagingNote(container)?.textContent).toContain('page 2 of 10');
-    expect(rows(container)).toHaveLength(50);
+    expect(pagingNote(container)?.textContent).toContain('page 2 of 3');
+    expect(rows(container).length).toBeLessThanOrEqual(50);
 
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
-    expect(pagingNote(container)?.textContent).toContain('page 4 of 10');
-    expect(rows(container)).toHaveLength(50);
+    expect(pagingNote(container)?.textContent).toContain('page 3 of 3');
+    expect(rows(container).length).toBeLessThanOrEqual(50);
+    expect(rows(container)).toHaveLength(20);
     expect(apiMocks.getClaimsOverviewForCase).toHaveBeenCalledTimes(1);
   });
 
