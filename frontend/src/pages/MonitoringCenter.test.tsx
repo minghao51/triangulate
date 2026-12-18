@@ -297,4 +297,36 @@ describe('MonitoringCenter truthful states', () => {
     expect(screen.getByRole('tab', { name: 'Performance', selected: true })).toBe(performanceTab);
     expect(screen.getByText(/exposes no response-time/i)).toBeDefined();
   });
+
+  it('moves tabs with roving keyboard focus so keyboard users are not stranded', async () => {
+    apiMocks.getCases.mockResolvedValue([monitoringCase]);
+    renderMonitoring();
+    await screen.findByRole('button', { name: /Port strike monitoring/i });
+
+    const monitorsTab = screen.getByRole('tab', { name: /Monitors/ });
+    const alertsTab = screen.getByRole('tab', { name: 'Alerts' });
+    const performanceTab = screen.getByRole('tab', { name: 'Performance' });
+
+    // Roving tabindex: Tab reaches the selected tab and skips the others.
+    expect(monitorsTab.getAttribute('tabindex')).toBe('0');
+    expect(alertsTab.getAttribute('tabindex')).toBe('-1');
+    expect(performanceTab.getAttribute('tabindex')).toBe('-1');
+    monitorsTab.focus();
+    expect(document.activeElement).toBe(monitorsTab);
+
+    // ArrowRight moves focus and selection to the next tab and its panel.
+    fireEvent.keyDown(monitorsTab, { key: 'ArrowRight' });
+    expect(alertsTab.getAttribute('aria-selected')).toBe('true');
+    expect(alertsTab.getAttribute('tabindex')).toBe('0');
+    expect(monitorsTab.getAttribute('tabindex')).toBe('-1');
+    expect(document.activeElement).toBe(alertsTab);
+    expect(screen.getByText(/exposes no alert feed/i)).toBeDefined();
+
+    // Home returns focus and selection to the first tab.
+    fireEvent.keyDown(alertsTab, { key: 'Home' });
+    expect(monitorsTab.getAttribute('aria-selected')).toBe('true');
+    expect(document.activeElement).toBe(monitorsTab);
+    expect(screen.queryByText(/exposes no alert feed/i)).toBeNull();
+    expect(screen.getByRole('button', { name: /Port strike monitoring/i })).toBeDefined();
+  });
 });

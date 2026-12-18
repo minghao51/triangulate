@@ -297,4 +297,74 @@ Local cleanup: removed the stale root `node_modules/` caches and the abandoned
 now ignores `node_modules/`, `.vite/`, `.vitest-cache/`. No Docker artifacts
 belonged to this repository, so nothing was pruned.
 
+## Round 4 — dependency security and the last a11y/error items
+
+### Vite / JavaScript advisories
+
+`npm audit` against the tracked `package-lock.json` reported 26 advisories
+(2 critical, 12 high, 10 moderate, 2 low), including:
+
+- `vite` 7.3.1 (critical): path traversal in optimized-deps `.map` handling,
+  `server.fs.deny` bypass with queries, arbitrary file read via the dev-server
+  WebSocket — fixed in 7.3.8;
+- `react-router` / `react-router-dom` 7.13.1 (high): RSC `turbo-stream`
+  deserialization RCE and related — bumped to 7.18.8;
+- transitive `esbuild`, `postcss`, `brace-expansion`, `nanoid`, `js-yaml`,
+  `browserslist`, `flatted`, ….
+
+`npm ci` then `npm audit fix` updated only `package-lock.json` (65 packages,
+no `package.json` range change). `npm audit` now reports **0 vulnerabilities**;
+CI runs `npm audit --audit-level=high`.
+
+### Python advisories
+
+`pip-audit` over `uv export` reported **206 advisories in 22 packages**.
+A blanket `uv lock --upgrade` (132 packages: FastAPI 0.168, Starlette 1.10,
+SQLAlchemy 2.1, Typer 0.29, OpenAI 3.73, Pydantic 2.14, Ruff 0.17…) was tried
+and reverted: it broke the two `app.routes` inventory tests and surfaced 252
+Ruff-default errors, so it belongs to a separate upgrade. Instead, staged
+package-scoped upgrades cleared every advisory with the existing app surface:
+
+- requests 2.34.2, urllib3 2.8.1, certifi, idna, pygments 2.21, aiohttp 3.14.5,
+  lxml 6.2.1, soupsieve 4.1.5, geopy 2.5, anyio 4.14.2, yarl 1.25.1;
+- black 26.12, filelock 4.6.2, fsspec 2026.9, multidict 7.3, lxml-html-clean
+  0.4.8, langchain-core 1.9.5, langgraph-checkpoint 4.4.1, langgraph-sdk
+  0.4.17, langsmith 0.18;
+- langgraph 1.3.4 (removes orjson, whose advisories had no fix);
+- litellm 1.114.1 (+ pydantic 2.14.4, boto3, tiktoken);
+- fastapi 0.168.3 + starlette 1.11.0 (+ opentelemetry-api).
+
+`pip-audit` now reports **no known vulnerabilities**; CI runs `uv export` +
+`uvx pip-audit`. FastAPI 0.168 nests included routers behind an
+`_IncludedRouter`, so the two route-inventory tests (`tests/test_http_api.py`,
+`tests/test_e03_inspector_readers.py`) now read `app.openapi()["paths"]`
+instead of `app.routes`; their behaviour assertions are unchanged.
+
+### Remaining a11y / error items
+
+- `MonitoringCenter` tabs: roving `tabIndex`, ArrowLeft/ArrowRight (wrapping),
+  Home/End, selection follows focus; test asserts the keyboard path.
+- `Dashboard`: a rejected `getMonitoringSummary` renders an explicit
+  `role="alert"` error instead of case-derived/zero health values.
+- `CaseExplorer`: list-error banner is `role="alert"`; test asserts alert +
+  Refresh recovery.
+
+### Changed-lines coverage gate
+
+CI backend now writes `coverage.xml` and, on pull requests, runs
+`uvx diff-cover coverage.xml --compare-branch=origin/<base> --fail-under=85`.
+
+### Final state (round 4)
+
+| Suite | Baseline | Now |
+| --- | --- | --- |
+| Frontend vitest tests | 674 (2 failing) | **554 passed** |
+| `npm audit` | 26 (2 critical) | **0** |
+| `pip-audit` | 206 in 22 packages | **0** |
+| Backend `uv run pytest -q` | 1033 passed | **972 passed, 7 deselected** |
+| Backend coverage | 86% | **85.37%** (floor 84, PR changed-lines 85) |
+| Frontend coverage | 87.23% / 79.83% branches | **86.96% / 79.78%** |
+| Playwright, all engines | not proven | **391 passed, 7 skipped** |
+
+
 

@@ -908,10 +908,12 @@ def test_post_surface_is_exactly_the_three_documented_routes(client):
         "/api/cases/{case_id}/review-actions/exceptions/{exception_id}",
         "/api/cases/{case_id}/annotations",
     }
+    # FastAPI 0.168 nests included routers, so app.routes no longer lists every
+    # endpoint; the generated OpenAPI paths are the public route surface.
     post_paths = {
-        getattr(route, "path", "")
-        for route in app.routes
-        if "POST" in getattr(route, "methods", set())
+        path
+        for path, operations in app.openapi()["paths"].items()
+        if "post" in operations
     }
     assert post_paths == documented_post_paths
 

@@ -226,7 +226,7 @@ const CaseExplorer: React.FC = () => {
       </div>
 
       {error && (
-        <div className="explorer-error">
+        <div className="explorer-error" role="alert">
           <AlertCircle size={16} />
           <span>Failed to load cases: {(error as Error).message}</span>
         </div>

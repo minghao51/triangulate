@@ -17,14 +17,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.11"
       - run: uv sync --frozen --all-extras
       - run: uv run ruff check src tests
+      - run: uv export --frozen --no-hashes --no-emit-project -o /tmp/requirements.txt
+      - run: uvx pip-audit -r /tmp/requirements.txt --progress-spinner off
       # Modest coverage floor: a low bar that catches accidental deletion of whole
       # suites, without rewarding filler tests. Raise deliberately, never reactively.
-      - run: uv run pytest -q --cov=src --cov-report=term:skip-covered --cov-fail-under=84
+      - run: uv run pytest -q --cov=src --cov-report=xml:coverage.xml --cov-report=term:skip-covered --cov-fail-under=84
+      # Stricter changed-lines check on pull requests.
+      - if: github.event_name == 'pull_request'
+        run: uvx diff-cover coverage.xml --compare-branch=origin/${{ github.base_ref }} --fail-under=85
 
   frontend:
     runs-on: ubuntu-latest
@@ -39,6 +46,7 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
+      - run: npm audit --audit-level=high
       - run: npm run check
       - run: npx --no-install vitest run --coverage --coverage.reporter=text-summary --coverage.thresholds.lines=86 --coverage.thresholds.branches=78 --coverage.thresholds.functions=81 --coverage.thresholds.statements=84
 

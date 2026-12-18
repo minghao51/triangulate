@@ -445,9 +445,8 @@ describe('CaseExplorer — list-read error and empty states', () => {
     apiMocks.getCases.mockRejectedValueOnce(new Error('upstream unavailable'));
     renderExplorer();
 
-    expect(
-      await screen.findByText('Failed to load cases: upstream unavailable')
-    ).toBeDefined();
+    const alert = await screen.findByRole('alert');
+    expect(within(alert).getByText('Failed to load cases: upstream unavailable')).toBeDefined();
     expect(rowTitles()).toHaveLength(0);
 
     apiMocks.getCases.mockResolvedValueOnce([cases[1]]);

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { getCases } from '../services/api';
 import Card, { CardHeader, CardTitle, CardBody } from '../components/design-system/Card';
@@ -19,6 +19,8 @@ import './MonitoringCenter.css';
 
 type MonitoringTab = 'monitors' | 'alerts' | 'performance';
 
+const MONITORING_TABS: MonitoringTab[] = ['monitors', 'alerts', 'performance'];
+
 const NOT_PROVIDED = 'Not provided by the API';
 
 const UNAVAILABLE_EXPLANATIONS: Record<Exclude<MonitoringTab, 'monitors'>, string> = {
@@ -37,6 +39,35 @@ const formatTimestamp = (value: string | null): string => {
 const MonitoringCenter: React.FC = () => {
   const [activeTab, setActiveTab] = useState<MonitoringTab>('monitors');
   const [selectedMonitorId, setSelectedMonitorId] = useState<string | null>(null);
+  const tabRefs = useRef<Partial<Record<MonitoringTab, HTMLButtonElement | null>>>({});
+
+  const handleTabKeyDown = (
+    event: React.KeyboardEvent<HTMLButtonElement>,
+    tab: MonitoringTab
+  ) => {
+    const currentIndex = MONITORING_TABS.indexOf(tab);
+    let nextTab: MonitoringTab | undefined;
+    switch (event.key) {
+      case 'ArrowRight':
+        nextTab = MONITORING_TABS[(currentIndex + 1) % MONITORING_TABS.length];
+        break;
+      case 'ArrowLeft':
+        nextTab =
+          MONITORING_TABS[(currentIndex - 1 + MONITORING_TABS.length) % MONITORING_TABS.length];
+        break;
+      case 'Home':
+        nextTab = MONITORING_TABS[0];
+        break;
+      case 'End':
+        nextTab = MONITORING_TABS[MONITORING_TABS.length - 1];
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    setActiveTab(nextTab);
+    tabRefs.current[nextTab]?.focus();
+  };
 
   // 30 s budget, and a hidden tab stops polling entirely.
   const refetchInterval = useVisibleRefetchInterval(30000);
@@ -186,15 +217,21 @@ const MonitoringCenter: React.FC = () => {
       </p>
 
       <div className="monitoring-tabs" role="tablist" aria-label="Monitoring sections">
-        {(['monitors', 'alerts', 'performance'] as MonitoringTab[]).map((tab) => (
+        {MONITORING_TABS.map((tab) => (
           <button
             key={tab}
+            ref={(element) => {
+              tabRefs.current[tab] = element;
+            }}
+            type="button"
             role="tab"
             id={`monitoring-tab-${tab}`}
             aria-selected={activeTab === tab}
             aria-controls={`monitoring-panel-${tab}`}
+            tabIndex={activeTab === tab ? 0 : -1}
             className={`monitoring-tab ${activeTab === tab ? 'monitoring-tab--active' : ''}`}
             onClick={() => setActiveTab(tab)}
+            onKeyDown={(event) => handleTabKeyDown(event, tab)}
           >
             {tab === 'monitors'
               ? hasResolvedData

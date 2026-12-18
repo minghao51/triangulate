@@ -276,6 +276,31 @@ describe('Dashboard — read failure and empty states', () => {
     expect(screen.queryByTestId('dashboard-queue-item')).toBeNull();
   });
 
+  it('shows an explicit error when the monitoring summary read fails without zero or healthy summary values', async () => {
+    apiMocks.getCases.mockResolvedValue([
+      makeCase({ id: 'case-sum', query: 'Summary failure case', openExceptionsCount: 0 }),
+    ]);
+    apiMocks.getMonitoringSummary.mockRejectedValueOnce(new Error('summary unavailable'));
+    renderDashboard();
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain(
+      'Failed to load recorded summary: summary unavailable'
+    );
+
+    // The successful case-list read still renders its data.
+    expect(screen.getAllByTestId('dashboard-queue-item')).toHaveLength(1);
+    expect(screen.getByTestId('dashboard-observed-material').textContent).toBe(
+      '1 case · 0 articles'
+    );
+
+    // No zeroed or healthy summary fallback is presented for the failed read.
+    expect(screen.queryByText('0 items')).toBeNull();
+    expect(screen.queryByText('Not recorded')).toBeNull();
+    expect(screen.queryByText('Not provided by the API')).toBeNull();
+    expect(screen.queryByText('Exception Queue')).toBeNull();
+  });
+
   it('renders the empty-dashboard states without inventing cases or health', async () => {
     renderDashboard();
 

@@ -139,7 +139,10 @@ const Dashboard: React.FC = () => {
     queryFn: getCases,
     refetchInterval,
   });
-  const { data: monitoringSummary } = useQuery({
+  const {
+    data: monitoringSummary,
+    error: monitoringSummaryError,
+  } = useQuery({
     queryKey: ['monitoringSummary'],
     queryFn: getMonitoringSummary,
     refetchInterval,
@@ -397,48 +400,60 @@ const Dashboard: React.FC = () => {
                 <CardTitle>Recorded Summary</CardTitle>
               </CardHeader>
               <CardBody>
-                <p className="dashboard-card-note">
-                  Values come from <code>GET /api/monitoring/summary</code>. Missing values are
-                  shown as <code>Not recorded</code> rather than as a zero.
-                </p>
-                <div className="health-list">
-                  <div className="health-item">
-                    <div className="health-info">
-                      <Activity size={16} className="health-icon" />
-                      <span className="health-label">Exception Queue</span>
-                    </div>
-                    <Badge variant={metrics.openExceptions > 0 ? 'warning' : 'success'} size="sm">
-                      {monitoringSummary?.review?.open_exceptions ?? metrics.openExceptions} items
-                    </Badge>
+                {monitoringSummaryError ? (
+                  <div className="dashboard-error" role="alert" data-testid="dashboard-summary-error">
+                    <AlertTriangle size={16} />
+                    <span>
+                      Failed to load recorded summary:{' '}
+                      {(monitoringSummaryError as Error).message}
+                    </span>
                   </div>
-                  <div className="health-item">
-                    <div className="health-info">
-                      <BarChart3 size={16} className="health-icon" />
-                      <span className="health-label">Avg Evaluation</span>
+                ) : (
+                  <>
+                    <p className="dashboard-card-note">
+                      Values come from <code>GET /api/monitoring/summary</code>. Missing values are
+                      shown as <code>Not recorded</code> rather than as a zero.
+                    </p>
+                    <div className="health-list">
+                      <div className="health-item">
+                        <div className="health-info">
+                          <Activity size={16} className="health-icon" />
+                          <span className="health-label">Exception Queue</span>
+                        </div>
+                        <Badge variant={metrics.openExceptions > 0 ? 'warning' : 'success'} size="sm">
+                          {monitoringSummary?.review?.open_exceptions ?? metrics.openExceptions} items
+                        </Badge>
+                      </div>
+                      <div className="health-item">
+                        <div className="health-info">
+                          <BarChart3 size={16} className="health-icon" />
+                          <span className="health-label">Avg Evaluation</span>
+                        </div>
+                        <Badge variant="info" size="sm">
+                          {monitoringSummary?.evaluation?.avg_overall_score ?? 'Not recorded'}
+                        </Badge>
+                      </div>
+                      <div className="health-item">
+                        <div className="health-info">
+                          <Clock size={16} className="health-icon" />
+                          <span className="health-label">Avg Stage Duration</span>
+                        </div>
+                        <Badge variant="neutral" size="sm">
+                          {monitoringSummary?.pipeline?.avg_duration_ms === undefined
+                            ? 'Not recorded'
+                            : `${monitoringSummary.pipeline.avg_duration_ms} ms`}
+                        </Badge>
+                      </div>
+                      <div className="health-item">
+                        <div className="health-info">
+                          <Sparkles size={16} className="health-icon" />
+                          <span className="health-label">Scheduling / alerts</span>
+                        </div>
+                        <Badge variant="neutral" size="sm">Not provided by the API</Badge>
+                      </div>
                     </div>
-                    <Badge variant="info" size="sm">
-                      {monitoringSummary?.evaluation?.avg_overall_score ?? 'Not recorded'}
-                    </Badge>
-                  </div>
-                  <div className="health-item">
-                    <div className="health-info">
-                      <Clock size={16} className="health-icon" />
-                      <span className="health-label">Avg Stage Duration</span>
-                    </div>
-                    <Badge variant="neutral" size="sm">
-                      {monitoringSummary?.pipeline?.avg_duration_ms === undefined
-                        ? 'Not recorded'
-                        : `${monitoringSummary.pipeline.avg_duration_ms} ms`}
-                    </Badge>
-                  </div>
-                  <div className="health-item">
-                    <div className="health-info">
-                      <Sparkles size={16} className="health-icon" />
-                      <span className="health-label">Scheduling / alerts</span>
-                    </div>
-                    <Badge variant="neutral" size="sm">Not provided by the API</Badge>
-                  </div>
-                </div>
+                  </>
+                )}
               </CardBody>
             </Card>
           </div>

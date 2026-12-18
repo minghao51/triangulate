@@ -1642,9 +1642,11 @@ def test_inspector_routes_are_get_only() -> None:
         "/api/cases/{case_id}/evidence/{evidence_id}",
         "/api/cases/{case_id}/evidence/{evidence_id}/captures/{capture_id}",
     )
+    # FastAPI 0.168 nests included routers, so app.routes no longer lists every
+    # endpoint; the generated OpenAPI operations are the public route surface.
     methods_by_path = {
-        getattr(route, "path", ""): set(getattr(route, "methods", set()))
-        for route in app.routes
+        path: {method.upper() for method in operations}
+        for path, operations in app.openapi()["paths"].items()
     }
     for path in inspector_paths:
         assert path in methods_by_path, path
